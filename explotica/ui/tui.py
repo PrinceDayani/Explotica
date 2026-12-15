@@ -2335,6 +2335,9 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
             self._secrets: set[str] = set()
             self._temp_files: set[str] = set()
             self._dashboard: Optional[subprocess.Popen] = None
+            # In-process network spider: stoppable via `x`, quit, exit.
+            self._spider_stop: Optional[threading.Event] = None
+            self._dashboard_port: int = 8765
             self._dashboard_log: Optional[str] = None
             self._shut_down = False
             self.host_actions, self._action_warnings = load_actions_checked()
@@ -2450,6 +2453,8 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
             if self._shut_down:
                 return
             self._shut_down = True
+            if self._spider_stop is not None:
+                self._spider_stop.set()
             try:
                 self.pool.stop_all(wait=True,
                                    timeout=self.pool.stop_grace_s + 8)
@@ -3390,10 +3395,20 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                 self._toast("Stopping… the scan writes partial results first.")
             return ok
 
+        def spider_running(self) -> bool:
+            stop = self._spider_stop
+            return stop is not None and not stop.is_set()
+
         def action_stop_scan(self) -> None:
+            stopped_spider = False
+            if self.spider_running():
+                self._spider_stop.set()
+                self._toast("Stopping the network spider…")
+                stopped_spider = True
             running = self.pool.running()
             if not running:
-                self._toast("No scans are running.")
+                if not stopped_spider:
+                    self._toast("No scans are running.")
                 return
 
             def done(choice: Optional[str]) -> None:
@@ -3406,7 +3421,7 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
 
         async def action_quit(self) -> None:
             running = self.pool.running()
-            if not running:
+            if not running and not self.spider_running():
                 self.exit()
                 return
 
@@ -3415,9 +3430,10 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                     self.exit()
             self.push_screen(ConfirmModal(
                 "Quit Explotica?",
-                Text(f"{len(running)} scan(s) are still running. Quitting "
-                     "stops them (partial results are written to their "
-                     "--json files)."),
+                Text(f"{len(running)} scan(s)"
+                     + (" and the network spider" if self.spider_running() else "")
+                     + " still running. Quitting stops them (partial scan "
+                     "results are written to their --json files)."),
                 confirm_label="Stop scans and quit", danger=True), done)
 
         def action_toggle_safe_mode(self) -> None:
@@ -3595,9 +3611,11 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                 kw["start_new_session"] = True
             try:
                 # stdin/stdout/stderr never touch the TUI's terminal.
+                from ..output.dashboard import DEFAULT_PORT, pick_port
+                self._dashboard_port = pick_port("127.0.0.1", DEFAULT_PORT)
                 self._dashboard = subprocess.Popen(
                     [sys.executable, "-m", "explotica.output.dashboard", path,
-                     "--no-launch"],
+                     "--no-launch", "--port", str(self._dashboard_port)],
                     stdin=subprocess.DEVNULL, stdout=fd,
                     stderr=subprocess.STDOUT, env=child_env(), **kw)
             except OSError as e:
@@ -3605,7 +3623,7 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                 return
             finally:
                 os.close(fd)
-            self._toast("Starting dashboard on http://127.0.0.1:8765 "
+            self._toast(f"Starting dashboard on http://127.0.0.1:{self._dashboard_port} "
                         "(read-only; stops when the TUI exits)…")
             self.set_timer(2.5, self._check_dashboard)
 
@@ -3614,7 +3632,8 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
             if proc is None:
                 return
             if proc.poll() is None:
-                self._toast("Dashboard running at http://127.0.0.1:8765")
+                self._toast("Dashboard running at "
+                            f"http://127.0.0.1:{self._dashboard_port}")
                 return
             tail = ""
             with contextlib.suppress(OSError):
@@ -3651,14 +3670,22 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                 def go(ok: Optional[bool]) -> None:
                     if not ok:
                         return
-                    self._toast(f"Spidering from {seed}…")
+                    if self.spider_running():
+                        self._toast("A spider is already running — press x "
+                                    "to stop it first.", "warning")
+                        return
+                    stop = threading.Event()
+                    self._spider_stop = stop
+                    self._toast(f"Spidering from {seed}… (press x to stop)")
 
                     def work() -> None:
                         try:
                             from ..discovery.network_spider import spider
-                            r = spider(seed, max_depth=2)
+                            r = spider(seed, max_depth=2, stop_event=stop)
                             body = Text(
-                                f"{r.get('subnet_count', 0)} subnet(s), "
+                                ("STOPPED — partial results\n" if r.get("stopped")
+                                 else "")
+                                + f"{r.get('subnet_count', 0)} subnet(s), "
                                 f"{r.get('router_count', 0)} router(s)\n\n")
                             for sn in (r.get("subnets") or [])[:200]:
                                 body.append(sanitize(sn, single_line=True,
@@ -3666,6 +3693,8 @@ def _define_textual_classes() -> None:  # noqa: C901 — one cohesive UI layer
                             self._post(ShowInfo("🕸 Network spider", body))
                         except Exception as e:  # noqa: BLE001
                             self._post(Toast(f"Spider failed: {e}", "error"))
+                        finally:
+                            stop.set()      # marks "not running" for x / quit
                     threading.Thread(target=work, daemon=True).start()
 
                 self.push_screen(ConfirmModal(

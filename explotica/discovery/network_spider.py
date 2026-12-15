@@ -236,7 +236,8 @@ def spider(seed_target: str, *,
             communities: Optional[list[str]] = None,
             timeout: float = 4.0,
             progress=None,
-            scope=None) -> dict:
+            scope=None,
+            stop_event=None) -> dict:
     """Recursively discover networks reachable from the seed target.
 
     Every subnet is checked against the authorized scope BEFORE it is
@@ -254,7 +255,11 @@ def spider(seed_target: str, *,
         "depth_reached": int,
         "skipped_out_of_scope": [CIDRs not swept],
         "scope_source": "explicit" | "active" | "seed" | ...,
+        "stopped": True when cancelled (results are partial),
       }
+
+    Cancellation: `stop_event` (a threading.Event) or the process shutdown
+    token stops the crawl between subnets / routers / SNMP attempts.
     """
     communities = communities or ["public", "private", "community"]
     auth_scope, scope_source = _spider_scope(seed_target, scope)
@@ -265,8 +270,18 @@ def spider(seed_target: str, *,
     queue: list[tuple[str, int]] = [(seed_target, 0)]
     visited: set[str] = set()
     max_depth_reached = 0
+    from ..safety_kit.shutdown import get_token
+    token = get_token()
 
+    def stopping() -> bool:
+        return bool((stop_event is not None and stop_event.is_set())
+                    or token.is_set())
+
+    stopped = False
     while queue:
+        if stopping():
+            stopped = True
+            break
         current, depth = queue.pop(0)
         if current in visited or depth > max_depth:
             continue
@@ -325,11 +340,17 @@ def spider(seed_target: str, *,
 
         # For each router, SNMP-walk for routes
         for router_ip in list(discovered_routers):
+            if stopping():
+                stopped = True
+                break
             if depth >= max_depth:
                 continue
             if not _host_in_scope(router_ip, auth_scope):
                 continue
             for community in communities:
+                if stopping():
+                    stopped = True
+                    break
                 if progress:
                     progress(f"spider: SNMP walk {router_ip} ({community})")
                 routes = snmp_walk_routes(router_ip, community=community,
@@ -375,8 +396,16 @@ def spider(seed_target: str, *,
                     queue.append((cidr, depth + 1))
                 break  # found a working community, stop trying others
 
+    if stopped:
+        try:
+            from ..core.notices import add_notice
+            add_notice("network-spider", "spider stopped on request; the "
+                       "topology is partial", "warning", target=seed_target)
+        except Exception:  # noqa: BLE001
+            pass
     return {
         "seed": seed_target,
+        "stopped": stopped,
         "subnets": sorted(discovered_subnets),
         "routers": sorted(discovered_routers),
         "edges": [{"router": r, "subnet": s} for r, s in edges],

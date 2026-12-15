@@ -736,6 +736,33 @@ def _origins_for(hosts: set[str]) -> set[str]:
     return {f"http://{h}" for h in hosts}
 
 
+DEFAULT_PORT = 8765
+
+
+def pick_port(host: str = "127.0.0.1", preferred: int = DEFAULT_PORT, *,
+              fallback: bool = True) -> int:
+    """Port to serve on.
+
+    preferred=0 → any free port. Otherwise `preferred` if it's free; if not
+    and `fallback`, the next free port in preferred+1..+20, then any free
+    port. Without fallback a busy port raises OSError — an explicitly
+    requested port must never move silently.
+    """
+    bind_host = host if host not in ("", "localhost") else "127.0.0.1"
+    if preferred and _port_free(host, preferred):
+        return preferred
+    if preferred and not fallback:
+        raise OSError(f"port {preferred} on {host} is already in use — pick "
+                      "another port (--port N, or --port 0 for any free port)")
+    for cand in (range(preferred + 1, min(preferred + 21, 65536)) if preferred else ()):
+        if _port_free(host, cand):
+            return cand
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.bind((bind_host, 0))
+        return s.getsockname()[1]
+
+
 def _port_free(host: str, port: int) -> bool:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     s = socket.socket(family, socket.SOCK_STREAM)
@@ -956,13 +983,17 @@ def create_app(json_path: Optional[str] = None, *, host: str = "127.0.0.1",
 
 # ── server ───────────────────────────────────────────────────────────────
 def serve(json_path: Optional[str] = None, *, host: str = "127.0.0.1",
-          port: int = 8765, allow_launch: bool = True, allow_remote: bool = False,
-          allowed_hosts: Optional[list[str]] = None) -> None:
+          port: int = DEFAULT_PORT, allow_launch: bool = True,
+          allow_remote: bool = False,
+          allowed_hosts: Optional[list[str]] = None,
+          port_fallback: bool = False) -> None:
     """Launch the dashboard server (blocks until Ctrl+C).
 
     json_path: optional initial scan to display. If None, the dashboard
                starts empty and you launch scans from the UI.
     allow_launch: if False, the scan-launch endpoints are disabled (viewer).
+    port_fallback: if the port is busy, serve on the next free one (the
+                   real URL is printed). port=0 always means "any free port".
     Raises OSError if the port can't be bound (e.g. already in use).
     """
     from ..core.stdio import ensure_utf8_stdio
@@ -971,9 +1002,10 @@ def serve(json_path: Optional[str] = None, *, host: str = "127.0.0.1",
         print("[!] fastapi + uvicorn required for dashboard.")
         print("    Install: pip install fastapi uvicorn[standard]")
         raise SystemExit(1)
-    if not _port_free(host, port):
-        raise OSError(f"port {port} on {host} is already in use — pick another "
-                      "port (--port N)")
+    requested = port
+    port = pick_port(host, port, fallback=port_fallback)
+    if requested and port != requested:
+        print(f"[*] Port {requested} is busy - using {port} instead")
 
     import uvicorn
     app = create_app(json_path, host=host, port=port, allow_launch=allow_launch,
@@ -1015,8 +1047,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "Omit to start empty and launch scans from the UI.")
     p.add_argument("--host", default="127.0.0.1",
                    help="Bind interface (default 127.0.0.1)")
-    p.add_argument("--port", type=int, default=8765,
-                   help="Listen port (default 8765)")
+    p.add_argument("--port", type=int, default=None,
+                   help=f"Listen port (default {DEFAULT_PORT}, or the next free "
+                        "port if it's busy; an explicit port is never moved; "
+                        "0 = any free port)")
     p.add_argument("--allow-remote", action="store_true",
                    help="Permit binding to a non-loopback --host (required "
                         "to expose the dashboard off-box; understand the risk).")
@@ -1035,9 +1069,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
-        serve(args.scan_json, host=args.host, port=args.port,
+        serve(args.scan_json, host=args.host,
+              port=DEFAULT_PORT if args.port is None else args.port,
               allow_launch=not args.no_launch, allow_remote=args.allow_remote,
-              allowed_hosts=args.allowed_host)
+              allowed_hosts=args.allowed_host, port_fallback=args.port is None)
     except OSError as e:
         print(f"[!] {e}")
         return 1

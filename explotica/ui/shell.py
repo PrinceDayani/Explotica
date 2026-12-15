@@ -1124,7 +1124,8 @@ class ExploticaShell(cmd.Cmd):
             console.print("  Or use the TUI instead:  [cyan]tui[/cyan]")
             return False
         port = 8765
-        if arg.strip():
+        explicit = bool(arg.strip())
+        if explicit:
             try:
                 port = int(arg.strip())
                 if not 1 <= port <= 65535:
@@ -1135,10 +1136,11 @@ class ExploticaShell(cmd.Cmd):
         path = self._ensure_on_disk()
         if path is None:
             return False
-        console.print(f"[green]Launching dashboard at http://127.0.0.1:{port}[/green]")
-        console.print("[dim]Ctrl-C to stop and return to the shell.[/dim]")
+        console.print("[green]Launching dashboard…[/green] [dim](its URL is "
+                      "printed below; Ctrl-C stops it and returns to the "
+                      "shell)[/dim]")
         try:
-            serve(str(path), host="127.0.0.1", port=port)
+            serve(str(path), host="127.0.0.1", port=port, port_fallback=not explicit)
         except KeyboardInterrupt:
             console.print("\n[dim]Dashboard stopped.[/dim]")
         except OSError as e:

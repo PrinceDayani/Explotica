@@ -1002,8 +1002,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="After scanning, launch the web dashboard. With no "
                         "PATH it serves the JSON this run wrote (--json); put "
                         "it after the target. Requires fastapi.")
-    p.add_argument("--dashboard-port", type=_port_number, default=8765,
-                   help="Dashboard listen port (default 8765)")
+    p.add_argument("--dashboard-port", type=_port_number, default=None,
+                   help="Dashboard listen port (default 8765, or the next free "
+                        "port if it's busy; an explicit port is never moved)")
     # ── Phase 35: extra-finding modules ──────────────────────────────
     p.add_argument("--honeypot-check", action="store_true",
                    help="Detect honeypots (Cowrie/Kippo/Dionaea/Conpot) in scan results")
@@ -1540,7 +1541,9 @@ def main(argv: list[str] | None = None) -> int:
             console.print(f"[red]Dashboard JSON not found: {_esc(dash_json)}[/red]")
             return 1
         try:
-            serve(dash_json, host="127.0.0.1", port=args.dashboard_port)
+            serve(dash_json, host="127.0.0.1",
+                  port=args.dashboard_port or 8765,
+                  port_fallback=args.dashboard_port is None)
         except KeyboardInterrupt:
             console.print("\n[dim]Dashboard stopped.[/dim]")
         except OSError as e:   # port in use / bind failure
