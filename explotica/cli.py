@@ -115,23 +115,244 @@ def _load_wordlist(path: Optional[str]) -> Optional[list[str]]:
 
 
 def parse_ports(spec: str) -> list[int]:
-    """Accept '22,80,443' or '1-1024' or 'top100'."""
-    spec = spec.strip().lower()
+    """Parse a port spec: 'all', 'top1000', 'top100', or a comma list of
+    ports and ranges ('22,80,443', '1-1024', '22,8000-8100').
+
+    Raises ValueError with a human-readable message for anything invalid:
+    empty items, reversed ranges, or ports outside 1-65535. Duplicates are
+    removed, first occurrence wins.
+    """
+    from .core.port_lists import ALL_PORTS, TOP_1000_PORTS
+    spec = (spec or "").strip().lower()
     if spec == "top100":
-        return TOP_100_PORTS
+        return list(TOP_100_PORTS)
     if spec == "top1000":
-        return list(range(1, 1001))
+        return list(TOP_1000_PORTS)
     if spec == "all":
-        return list(range(1, 65536))
+        return list(ALL_PORTS)
+    if not spec:
+        raise ValueError("empty port specification")
     out: list[int] = []
+    seen: set[int] = set()
+
+    def _port(text: str) -> int:
+        text = text.strip()
+        if not text.isdigit():
+            raise ValueError(f"'{text}' is not a port number")
+        n = int(text)
+        if not 1 <= n <= 65535:
+            raise ValueError(f"port {n} is outside 1-65535")
+        return n
+
     for chunk in spec.split(","):
         chunk = chunk.strip()
+        if not chunk:
+            raise ValueError(f"empty item in '{spec}' (stray comma?)")
         if "-" in chunk:
-            lo, hi = chunk.split("-", 1)
-            out.extend(range(int(lo), int(hi) + 1))
+            lo_s, hi_s = chunk.split("-", 1)
+            if not lo_s.strip() or not hi_s.strip():
+                raise ValueError(f"incomplete range '{chunk}'")
+            lo, hi = _port(lo_s), _port(hi_s)
+            if lo > hi:
+                raise ValueError(f"reversed range '{chunk}' (did you mean {hi}-{lo}?)")
+            rng = range(lo, hi + 1)
         else:
-            out.append(int(chunk))
+            rng = (_port(chunk),)
+        for n in rng:
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
     return out
+
+
+# ── Argparse value types (bounds-checked) ───────────────────────────────
+def _positive_int(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not an integer")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1 (got {n})")
+    return n
+
+
+def _nonneg_int(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not an integer")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0 (got {n})")
+    return n
+
+
+def _positive_float(text: str) -> float:
+    try:
+        f = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a number")
+    if not f > 0:
+        raise argparse.ArgumentTypeError(f"must be > 0 (got {f})")
+    return f
+
+
+def _port_number(text: str) -> int:
+    n = _positive_int(text)
+    if n > 65535:
+        raise argparse.ArgumentTypeError(f"port {n} is outside 1-65535")
+    return n
+
+
+# ── Presets ─────────────────────────────────────────────────────────────
+FULL_COVERAGE_FLAGS = (
+    "vuln_scan", "deep", "use_nmap", "use_searchsploit", "rich_intel",
+    "epss_kev", "unmask", "udp_probe", "web_crawl", "shodan", "ssh_enum",
+    "dns_enum", "service_intel", "http_audit", "osint", "netfabric",
+    "async_io", "honeypot_check", "web_security", "ics", "prioritize",
+    "os_fp_db", "verify_cves", "verify_cves_v2",
+)
+
+ALL_THE_THINGS_EXTRA = (
+    "check_default_creds", "check_takeover", "smtp_audit", "web_fuzz",
+    "web_appscan", "jwt_crack", "graphql_audit", "dom_xss", "idor_test",
+    "subdomain_enum", "container_scan", "db_fingerprint", "snmp_inventory",
+)
+
+_SPEED_TIERS = {
+    # tier: (workers, port_timeout, banner_timeout)
+    None: (16, 0.4, 1.0),
+    "aggressive": (128, 0.25, 0.7),
+    "ultra": (256, 0.15, 0.5),
+    "turbo": (384, 0.08, 0.3),
+}
+
+
+def apply_presets(args) -> tuple[list[str], list[str]]:
+    """Expand presets into explicit flags, fill speed defaults, then apply
+    --safe-mode. Mutates `args`. Returns (messages, safe_mode_cleared).
+
+    Explicit user values always win: speed tiers only fill --workers /
+    --port-timeout / --banner-timeout / -p when the user didn't set them.
+    Safe-mode runs LAST so no preset can re-enable an intrusive check.
+    """
+    msgs: list[str] = []
+    # UDP tuning/evasion flags tune a UDP scan, so the scan must be on.
+    if (getattr(args, "udp_full", False) or getattr(args, "udp_raw", False)
+            or getattr(args, "udp_source_port", None)
+            or getattr(args, "udp_data_length", 0)
+            or getattr(args, "udp_decoys", None)
+            or getattr(args, "udp_fragment", False)):
+        args.udp_probe = True
+
+    if getattr(args, "all_the_things", False):
+        args.full_coverage = True
+    if getattr(args, "full_coverage", False):
+        for dest in FULL_COVERAGE_FLAGS:
+            setattr(args, dest, True)
+        if getattr(args, "compliance", None) is None:
+            args.compliance = "cis"
+        args.aggressive = True
+        if getattr(args, "ports", None) is None:
+            args.ports = "top1000"
+        msgs.append("[bold magenta]--full-coverage:[/bold magenta] enabling "
+                    + " ".join("--" + d.replace("_", "-") for d in FULL_COVERAGE_FLAGS)
+                    + f" --compliance {args.compliance} --aggressive "
+                    + f"(ports={args.ports})")
+    if getattr(args, "all_the_things", False):
+        for dest in ALL_THE_THINGS_EXTRA:
+            setattr(args, dest, True)
+        msgs.append("[bold red]⚠ --all-the-things:[/bold red] also enabling "
+                    + " ".join("--" + d.replace("_", "-") for d in ALL_THE_THINGS_EXTRA)
+                    + ". ENSURE AUTHORIZED ENGAGEMENT.")
+    if getattr(args, "ports", None) is None:
+        args.ports = "all"
+
+    if getattr(args, "turbo", False):
+        args.ultra = args.aggressive = True
+        tier = "turbo"
+    elif getattr(args, "ultra", False):
+        args.aggressive = True
+        tier = "ultra"
+    elif getattr(args, "aggressive", False):
+        tier = "aggressive"
+    else:
+        tier = None
+    workers, port_t, banner_t = _SPEED_TIERS[tier]
+    if getattr(args, "workers", None) is None:
+        args.workers = workers
+    if getattr(args, "port_timeout", None) is None:
+        args.port_timeout = port_t
+    if getattr(args, "banner_timeout", None) is None:
+        args.banner_timeout = banner_t
+    if tier:
+        msgs.append(f"[yellow]--{tier}:[/yellow] workers={args.workers}, "
+                    f"port_timeout={args.port_timeout}s, "
+                    f"banner_timeout={args.banner_timeout}s")
+
+    cleared: list[str] = []
+    if getattr(args, "safe_mode", False):
+        from .safety_kit.safety import apply_safe_mode_to_args
+        cleared = apply_safe_mode_to_args(args)
+    return msgs, cleared
+
+
+def active_checks_for_argv(argv: list[str]) -> list[str]:
+    """Which ACTIVE/INTRUSIVE checks would `explotica <argv>` run?
+
+    Front-ends that spawn a child scan (TUI, shell, web dashboard, daemon)
+    call this to show their own authorization dialog, then pass --yes to the
+    child (whose stdin is closed). Uses the CLI's own parser + preset rules,
+    so it can't drift from what the scan actually does.
+    Raises ValueError when argv doesn't parse.
+    """
+    import contextlib
+    import io
+    from .safety_kit.safety import classify_args_risk
+    parser = build_parser()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            args = parser.parse_args(list(argv))
+    except SystemExit:
+        raise ValueError(err.getvalue().strip().splitlines()[-1]
+                         if err.getvalue().strip() else "invalid arguments")
+    apply_presets(args)
+    return classify_args_risk(args)[1]
+
+
+def _build_udp_evasion(args):
+    decoys = getattr(args, "udp_decoys", None)
+    if not (getattr(args, "udp_source_port", None) or getattr(args, "udp_data_length", 0)
+            or decoys or getattr(args, "udp_fragment", False)):
+        return None
+    from .discovery.udp_scan import Evasion
+    return Evasion(
+        source_port=getattr(args, "udp_source_port", None),
+        data_length=getattr(args, "udp_data_length", 0) or 0,
+        decoys=tuple(x.strip() for x in decoys.split(",") if x.strip()) if decoys else (),
+        fragment=getattr(args, "udp_fragment", False),
+    )
+
+
+LARGE_TARGET_ADDRESSES = 65536
+
+
+def target_size(target: str) -> tuple[int, int]:
+    """(total addresses, largest IPv6 block) for a target spec. Names = 1."""
+    import ipaddress
+    from .safety_kit.safety import Scope
+    total = 0
+    v6_max = 0
+    for piece in Scope.split_target(target):
+        try:
+            net = ipaddress.ip_network(piece, strict=False)
+        except ValueError:
+            total += 1
+            continue
+        total += net.num_addresses
+        if net.version == 6:
+            v6_max = max(v6_max, net.num_addresses)
+    return total, v6_max
 
 
 _SEVERITY_STYLE = {
@@ -407,10 +628,9 @@ def render_result(result: ScanResult, show_vulns: bool = False) -> Table:
     return table
 
 
-def main(argv: list[str] | None = None) -> int:
-    # Must run before anything prints: a piped/redirected stdout on Windows is
-    # cp1252 and crashes on spinner/box glyphs (see core/stdio.py).
-    ensure_utf8_stdio()
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI parser. Shared by main() and active_checks_for_argv() so
+    front-ends classify argv with exactly the rules the CLI uses."""
     p = argparse.ArgumentParser(
         prog="explotica",
         description="Network discovery & reconnaissance — for authorized use only.",
@@ -421,16 +641,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--auto", action="store_true",
                    help="Auto-discover all directly-connected subnets and scan "
                         "each. Don't combine with a positional target.")
-    p.add_argument("--max-hosts-per-subnet", type=int, default=4096,
+    p.add_argument("--max-hosts-per-subnet", type=_positive_int, default=4096,
                    help="Refuse to auto-scan subnets larger than this many "
                         "addresses (default: 4096 = /20).")
     p.add_argument("--list-network", action="store_true",
                    help="Just print the discovered subnets and exit — no scanning.")
-    p.add_argument("-p", "--ports", default="all",
-                   help="Ports: 'all' (default — 1-65535), 'top1000', "
-                        "'top100', or '22,80,443' or '1-1024'. "
-                        "Phase 56: default is now full 65k range; use top1000 "
-                        "or top100 explicitly for fast triage.")
+    p.add_argument("-p", "--ports", default=None,
+                   help="Ports: 'all' (1-65535; the default), 'top1000', "
+                        "'top100', or a list/range like '22,80,443' or "
+                        "'1-1024'. --full-coverage defaults to top1000.")
     p.add_argument("--open-only", action="store_true",
                    help="Emit only open ports in output (legacy behavior). "
                         "Default is to emit open + closed + filtered.")
@@ -488,10 +707,10 @@ def main(argv: list[str] | None = None) -> int:
                         "scapy + root/Npcap) for true filtered-vs-closed "
                         "accuracy. Falls back to connected-socket mode if "
                         "unavailable.")
-    p.add_argument("--udp-source-port", type=int, metavar="PORT",
+    p.add_argument("--udp-source-port", type=_port_number, metavar="PORT",
                    help="UDP evasion: send probes from this source port "
                         "(e.g. 53) to slip past port-based firewall ACLs.")
-    p.add_argument("--udp-data-length", type=int, default=0, metavar="N",
+    p.add_argument("--udp-data-length", type=_nonneg_int, default=0, metavar="N",
                    help="UDP evasion: append N random bytes to each probe to "
                         "defeat fixed-size/signature IDS rules.")
     p.add_argument("--udp-decoys", metavar="IP,IP,...",
@@ -534,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dashboard", metavar="PATH",
                    help="After scanning, launch the web dashboard serving the "
                         "given JSON (or the one just written). Requires fastapi.")
-    p.add_argument("--dashboard-port", type=int, default=8765,
+    p.add_argument("--dashboard-port", type=_port_number, default=8765,
                    help="Dashboard listen port (default 8765)")
     # ── Phase 35: extra-finding modules ──────────────────────────────
     p.add_argument("--honeypot-check", action="store_true",
@@ -664,19 +883,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--subdomain-wordlist", default=None,
                    help="Path to custom subdomain wordlist (one per line)")
     p.add_argument("--all-the-things", action="store_true",
-                   help="EVERYTHING — full-coverage + ALL active opt-in checks. "
-                        "Requires authorized engagement (account lockout / login attempts).")
+                   help="EVERYTHING — --full-coverage plus: "
+                        + ", ".join("--" + d.replace("_", "-")
+                                    for d in ALL_THE_THINGS_EXTRA)
+                        + ". Requires an authorized engagement (account "
+                        "lockout / login attempts / injection payloads). "
+                        "Time-based SQLi (--sqli-time) stays opt-in.")
     p.add_argument("--netfabric", action="store_true",
                    help="Network-fabric intel: DHCP DISCOVER broadcast + "
                         "traceroute hop discovery to live hosts.")
     p.add_argument("--full-coverage", action="store_true",
-                   help="MAXIMUM COVERAGE preset. Turns on: --vuln-scan, --deep, "
-                        "--use-nmap, --use-searchsploit, --aggressive. "
-                        "Defaults --ports to top1000 if not set.")
-    p.add_argument("--nmap-timeout", type=int, default=120,
-                   help="Per-host nmap timeout in seconds (default: 120)")
-    p.add_argument("--workers", type=int, default=16,
-                   help="Parallel host workers (default: 16)")
+                   help="MAXIMUM COVERAGE preset (NOT safe-by-default). Turns "
+                        "on: " + ", ".join("--" + d.replace("_", "-")
+                                           for d in FULL_COVERAGE_FLAGS)
+                        + ", --compliance cis and --aggressive. Includes nmap "
+                        "`vuln` NSE scripts, ICS probes and CVE verification "
+                        "probes, and sends target data to NVD/Shodan/crt.sh. "
+                        "Defaults --ports to top1000 when -p is not given.")
+    p.add_argument("--nmap-timeout", type=_positive_int, default=120,
+                   help="nmap time budget per host in seconds; the one-shot "
+                        "nmap run gets this × number of hosts (default: 120)")
+    p.add_argument("--workers", type=_positive_int, default=None,
+                   help="Parallel host workers (default: 16; --aggressive 128, "
+                        "--ultra 256, --turbo 384 unless set explicitly)")
     p.add_argument("--aggressive", action="store_true",
                    help="Crank parallelism: host workers 16 → 128, lower "
                         "timeouts, parallel banner/deep probes. Faster but noisier.")
@@ -688,9 +917,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="Reckless speed mode: 384 workers, 0.08s port timeout, "
                         "0.3s banner timeout. Implies --ultra. Trusted LANs only "
                         "— may miss slow hosts.")
-    p.add_argument("--port-timeout", type=float, default=0.4,
-                   help="TCP connect timeout per port (default: 0.4s — LAN tuned)")
-    p.add_argument("--banner-timeout", type=float, default=1.0,
+    p.add_argument("--port-timeout", type=_positive_float, default=None,
+                   help="TCP connect timeout per port (default: 0.4s — LAN "
+                        "tuned; the speed presets lower it unless set "
+                        "explicitly)")
+    p.add_argument("--banner-timeout", type=_positive_float, default=None,
                    help="Banner read timeout per port (default: 1.0s)")
     p.add_argument("--json", metavar="PATH",
                    help="Also write results as JSON to PATH")
@@ -709,13 +940,19 @@ def main(argv: list[str] | None = None) -> int:
     # ── Phase 62: production safety flags ────────────────────────────────
     p.add_argument("--strict-scope", dest="strict_scope", action="store_true",
                    default=True,
-                   help="Refuse to probe IPs outside --target (default ON)")
+                   help="Refuse to probe hosts outside --target (default ON). "
+                        "Domains named via --ad-enum/--ad-dc are added to "
+                        "the scope explicitly.")
     p.add_argument("--no-strict-scope", dest="strict_scope",
                    action="store_false",
                    help="Allow probes outside --target (warnings only)")
     p.add_argument("--safe-mode", action="store_true",
-                   help="Disable ALL active checks that could cause harm "
-                        "(default-creds, web-fuzz, syn-scan, AS-REP, etc.)")
+                   help="Allow only passive and benign active checks. Every "
+                        "intrusive check (default creds, fuzzing, AS-REP, "
+                        "credentialed logins, nmap vuln scripts, ICS, CVE "
+                        "verification, SYN/evasion scans, ...) is switched "
+                        "off — even when a preset like --all-the-things "
+                        "turned it on.")
     p.add_argument("--yes", "-y", action="store_true",
                    help="Skip the authorization confirmation prompt "
                         "(equivalent to EXPLOTICA_I_AM_AUTHORIZED=1)")
@@ -735,8 +972,24 @@ def main(argv: list[str] | None = None) -> int:
                    help="Write partial scan to PATH every N hosts so crashes "
                         "don't lose work. Auto-set to the --json path if "
                         "--json is given.")
-    p.add_argument("--checkpoint-every", type=int, default=10,
+    p.add_argument("--checkpoint-every", type=_positive_int, default=10,
                    help="Checkpoint every N completed hosts (default: 10)")
+    p.add_argument("--resume", action="store_true",
+                   help="Resume an interrupted scan from its checkpoint "
+                        "(--checkpoint PATH, or the --json path): hosts "
+                        "already completed are kept, the rest are scanned.")
+    p.add_argument("--allow-large-target", action="store_true",
+                   help="Permit targets larger than 65,536 addresses (a /16). "
+                        "IPv6 ranges larger than that are never swept — list "
+                        "hosts explicitly.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Must run before anything prints: a piped/redirected stdout on Windows is
+    # cp1252 and crashes on spinner/box glyphs (see core/stdio.py).
+    ensure_utf8_stdio()
+    p = build_parser()
     args = p.parse_args(argv)
 
     # --shell launches the REPL
@@ -764,175 +1017,58 @@ def main(argv: list[str] | None = None) -> int:
 
     # ── Phase 62: structured logging + safety + shutdown ────────────────
     from .safety_kit.logging_config import configure as configure_logging
-    log_level = (args.log_level
-                 or ("DEBUG" if args.verbose else None)
-                 or None)
+    log_level = args.log_level or ("DEBUG" if args.verbose else None)
     configure_logging(level=log_level, logfile=args.log_file,
                        format_kind="json" if args.log_json else "plain",
                        force=True)
 
-    # Install scope enforcement based on --target
-    if args.target:
-        from .safety_kit.safety import Scope, set_active_scope
-        try:
-            scope = Scope.from_target(args.target, strict=args.strict_scope)
-            set_active_scope(scope)
-        except Exception as e:
-            log.warning("could not establish scope from target: %s", e)
-
-    # Install safe-mode if requested
+    # Presets → explicit flags; safe-mode last so nothing re-enables an
+    # intrusive check.
+    preset_msgs, safe_cleared = apply_presets(args)
+    from .safety_kit.safety import (SafeMode, Scope, set_active_scope,
+                                    set_safe_mode)
+    set_safe_mode(SafeMode.safe_all() if args.safe_mode else SafeMode.disabled())
+    for m in preset_msgs:
+        console.print(m)
     if args.safe_mode:
-        from .safety_kit.safety import SafeMode, set_safe_mode
-        set_safe_mode(SafeMode.safe_all())
-        log.warning("safe-mode enabled: active checks disabled")
+        console.print("[green]--safe-mode:[/green] intrusive checks blocked"
+                      + (": switched off " + ", ".join(
+                          "--" + d.replace("_", "-") for d in safe_cleared)
+                         if safe_cleared else ""))
 
-    # Install signal handlers for graceful Ctrl+C
-    from .safety_kit.shutdown import install_signal_handlers
-    install_signal_handlers(
-        emergency_dump_path=args.json if hasattr(args, "json") else None,
-    )
+    _udp_evasion = _build_udp_evasion(args)
 
-    # --full-coverage preset: maximum vuln discovery
-    # --udp-full / --udp-raw / evasion flags imply --udp-probe (they tune a UDP
-    # scan, so the scan must be on).
-    _udp_decoys = getattr(args, "udp_decoys", None)
-    _udp_evasion = None
-    if (getattr(args, "udp_source_port", None) or getattr(args, "udp_data_length", 0)
-            or _udp_decoys or getattr(args, "udp_fragment", False)):
-        from .discovery.udp_scan import Evasion
-        _udp_evasion = Evasion(
-            source_port=getattr(args, "udp_source_port", None),
-            data_length=getattr(args, "udp_data_length", 0) or 0,
-            decoys=tuple(x.strip() for x in _udp_decoys.split(",")
-                         if x.strip()) if _udp_decoys else (),
-            fragment=getattr(args, "udp_fragment", False),
-        )
-    if (getattr(args, "udp_full", False) or getattr(args, "udp_raw", False)
-            or _udp_evasion is not None):
-        args.udp_probe = True
+    # Scope: fails CLOSED on an unparseable target. Off-target infrastructure
+    # the user names explicitly (AD domain / DC) is part of the declaration.
+    set_active_scope(None)
+    if args.target:
+        try:
+            scope = Scope.from_target(args.target, strict=args.strict_scope,
+                                      resolve=True)
+        except ValueError as e:
+            console.print(f"[red]Invalid target:[/red] {_esc(str(e))}")
+            return 2
+        if args.ad_enum:
+            scope.add_domain(args.ad_enum)
+        if args.ad_dc:
+            try:
+                scope.add_network(args.ad_dc, raise_on_error=True)
+            except ValueError:
+                scope.add_domain(args.ad_dc)
+                scope.add_resolved(args.ad_dc)
+        set_active_scope(scope)
 
-    if args.full_coverage:
-        args.vuln_scan = True
-        args.deep = True
-        args.use_nmap = True
-        args.use_searchsploit = True
-        args.rich_intel = True
-        args.epss_kev = True
-        args.unmask = True
-        args.udp_probe = True
-        args.web_crawl = True
-        args.shodan = True
-        args.ssh_enum = True
-        args.dns_enum = True
-        args.service_intel = True
-        args.http_audit = True
-        args.osint = True
-        args.netfabric = True
-        args.async_io = True
-        # Passive-analysis modules (safe — operate on existing scan data)
-        args.honeypot_check = True
-        args.web_security = True
-        args.ics = True
-        args.prioritize = True
-        # Phase 36-38: deep scanning side
-        args.os_fp_db = True
-        args.verify_cves = True
-        # Phase 39-42: deeper scan + verification + compliance
-        args.verify_cves_v2 = True
-        if args.compliance is None:
-            args.compliance = "cis"  # default to CIS Benchmarks
-        # NOTE: --syn-scan deliberately NOT included in --full-coverage.
-        # Per-packet L3 routing in scapy makes it slower than async TCP on
-        # most LANs. Opt in explicitly via --syn-scan when you want it.
-        args.aggressive = True
-
-    # --all-the-things turns on everything including active opt-in modules
-    if args.all_the_things:
-        args.full_coverage = True
-        # Re-run the full-coverage block to inherit all settings
-        args.vuln_scan = True
-        args.deep = True
-        args.use_nmap = True
-        args.use_searchsploit = True
-        args.rich_intel = True
-        args.epss_kev = True
-        args.unmask = True
-        args.udp_probe = True
-        args.web_crawl = True
-        args.shodan = True
-        args.ssh_enum = True
-        args.dns_enum = True
-        args.service_intel = True
-        args.http_audit = True
-        args.osint = True
-        args.netfabric = True
-        args.async_io = True
-        args.honeypot_check = True
-        args.web_security = True
-        args.ics = True
-        args.prioritize = True
-        args.os_fp_db = True
-        args.verify_cves = True
-        args.aggressive = True
-        # PLUS active opt-in modules:
-        args.check_default_creds = True
-        args.check_takeover = True
-        args.smtp_audit = True
-        if args.ports == "top100":
-            args.ports = "top1000"
-        console.print(
-            "[bold red]⚠ --all-the-things:[/bold red] enabling ALL active "
-            "checks (default creds, takeover, SMTP audit). "
-            "ENSURE AUTHORIZED ENGAGEMENT."
-        )
-        if args.ports == "top100":  # only override the default
-            args.ports = "top1000"
-        console.print(
-            "[bold magenta]--full-coverage:[/bold magenta] enabling "
-            "--vuln-scan --deep --use-nmap --use-searchsploit --rich-intel "
-            "--epss-kev --unmask --udp-probe --web-crawl --shodan "
-            "--ssh-enum --dns-enum --service-intel --http-audit --osint "
-            "--netfabric --aggressive, "
-            f"--ports={args.ports}"
-        )
-
-    # --turbo > --ultra > --aggressive (each subsumes the previous)
-    if args.turbo:
-        args.ultra = True
-        args.aggressive = True
-        if args.workers <= 16:
-            args.workers = 384
-        args.port_timeout = 0.08
-        args.banner_timeout = 0.3
-        console.print(
-            f"[bold red]--turbo:[/bold red] workers={args.workers}, "
-            f"port_timeout={args.port_timeout}s, "
-            f"banner_timeout={args.banner_timeout}s "
-            "[dim](reckless — trusted LANs only)[/dim]"
-        )
-    elif args.ultra:
-        args.aggressive = True
-        if args.workers <= 16:
-            args.workers = 256
-        args.port_timeout = 0.15
-        args.banner_timeout = 0.5
-        console.print(
-            f"[red]--ultra:[/red] workers={args.workers}, "
-            f"port_timeout={args.port_timeout}s, "
-            f"banner_timeout={args.banner_timeout}s"
-        )
-    elif args.aggressive:
-        if args.workers <= 16:
-            args.workers = 128
-        if args.port_timeout >= 0.4:
-            args.port_timeout = 0.25
-        if args.banner_timeout >= 1.0:
-            args.banner_timeout = 0.7
-        console.print(
-            f"[yellow]--aggressive:[/yellow] workers={args.workers}, "
-            f"port_timeout={args.port_timeout}s, "
-            f"banner_timeout={args.banner_timeout}s"
-        )
+        n_addr, v6_block = target_size(args.target)
+        if v6_block > LARGE_TARGET_ADDRESSES:
+            console.print("[red]IPv6 ranges larger than a /112 can't be swept "
+                          "(a /64 is 2^64 addresses).[/red] List the hosts "
+                          "explicitly, comma-separated.")
+            return 2
+        if n_addr > LARGE_TARGET_ADDRESSES and not args.allow_large_target:
+            console.print(f"[red]Target has {n_addr:,} addresses[/red] (more "
+                          f"than {LARGE_TARGET_ADDRESSES:,}). Narrow it, or pass "
+                          "--allow-large-target if you really mean it.")
+            return 2
 
     # ── --list-network: read-only enumeration, no scanning ───────────
     if args.list_network:

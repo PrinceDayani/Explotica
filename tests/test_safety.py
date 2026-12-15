@@ -88,11 +88,21 @@ class TestSafeMode:
         assert not sm.gate("web_fuzz")
         assert not sm.gate("asrep_roast")
 
-    def test_unknown_check_passes(self):
-        """Categories not in BLOCKABLE_CHECKS should not be silently blocked."""
+    def test_unknown_check_is_blocked_in_safe_mode(self):
+        """Safe-mode is an allowlist: a check it doesn't know is blocked, so a
+        new module can't bypass it by using an unregistered gate name."""
         sm = SafeMode.safe_all()
-        # Anything not in blocked set is allowed — including unknown
-        assert sm.gate("unknown_category_xyz")
+        assert not sm.gate("unknown_category_xyz")
+
+    def test_safe_mode_allows_passive_and_benign_active(self):
+        sm = SafeMode.safe_all()
+        for check in ("vuln_scan", "epss_kev", "rich_intel", "web_crawl", "deep"):
+            assert sm.gate(check), check
+        for check in ("ics", "use_nmap", "ssh_creds", "dom_xss", "verify_cves"):
+            assert not sm.gate(check), check
+
+    def test_disabled_mode_allows_unknown(self):
+        assert SafeMode.disabled().gate("unknown_category_xyz")
 
     def test_partial_block(self):
         sm = SafeMode({"syn_scan", "web_fuzz"})
@@ -156,7 +166,7 @@ class TestClassify:
             web_fuzz = True
             check_default_creds = True
         low, active = classify_args_risk(A())
-        assert any("DANGEROUS" in c for c in active)
+        assert all("INTRUSIVE" in c for c in active)
         assert len(active) == 2
 
     def test_all_the_things_flagged(self):
