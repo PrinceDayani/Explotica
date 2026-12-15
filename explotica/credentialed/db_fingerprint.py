@@ -24,13 +24,101 @@ import logging
 import re
 import socket
 import struct
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
-from ..core.constants import TIMEOUT, USER_AGENT
-from ..core.models import CVE, Port
+from ..core.constants import USER_AGENT
+from ..core.models import Port
 
 log = logging.getLogger(__name__)
+
+_NOTICE_SOURCE = "db_fingerprint"
+# Hard caps on what a (possibly hostile) server can make us buffer.
+_MAX_HTTP_BODY = 1 * 1024 * 1024      # ES / CouchDB root documents are < 4 KiB
+_MAX_REDIS_INFO = 4096                 # matches the historical INFO read cap
+
+
+def _notice(message: str, level: str = "warning",
+            target: Optional[str] = None) -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice(_NOTICE_SOURCE, message, level, target=target)
+    except Exception:  # noqa: BLE001 — reporting must never break a probe
+        pass
+
+
+def _close_quietly(obj) -> None:
+    if obj is None:
+        return
+    try:
+        obj.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _recv_until(sock: socket.socket, *, cap: int, deadline: float,
+                stop: Optional[bytes] = None, chunk: int = 2048) -> bytes:
+    """recv() until EOF, `cap` bytes, `stop` marker, or the overall deadline.
+
+    The per-recv socket timeout alone lets a slow-drip server keep us here
+    indefinitely; `deadline` (time.monotonic()) bounds the whole loop.
+    """
+    data = bytearray()
+    while len(data) < cap:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock.settimeout(remaining)
+        try:
+            part = sock.recv(min(chunk, cap - len(data)))
+        except socket.timeout:
+            break
+        if not part:
+            break
+        data += part
+        if stop is not None and stop in data:
+            break
+    return bytes(data)
+
+
+class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow HTTP redirects only to hosts inside the declared scope."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            new_host = urllib.parse.urlsplit(newurl).hostname or ""
+        except ValueError:
+            new_host = ""
+        old_host = urllib.parse.urlsplit(req.full_url).hostname or ""
+        if new_host and new_host != old_host:
+            from ..safety_kit.safety import in_scope
+            if not in_scope(new_host):
+                _notice("skipped HTTP redirect to out-of-scope host "
+                        + new_host, "info", target=old_host or None)
+                raise urllib.error.HTTPError(
+                    newurl, code, "redirect to out-of-scope host refused",
+                    headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get(req: urllib.request.Request, *, timeout: float,
+              context=None, cap: int = _MAX_HTTP_BODY):
+    """GET with a scope-checked redirect policy and a capped body read.
+
+    Returns (headers, body_bytes, truncated).
+    """
+    handlers: list = [_ScopedRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=timeout) as resp:
+        body = resp.read(cap + 1)
+        headers = resp.headers
+    truncated = len(body) > cap
+    return headers, body[:cap], truncated
 
 
 # ── MySQL / MariaDB ──────────────────────────────────────────────────────
@@ -56,16 +144,18 @@ def fingerprint_mysql(host: str, port: int = 3306,
             return result
     except ImportError:
         log.debug("mysql_protocol unavailable; using minimal fallback")
-    except Exception as e:
-        log.debug("mysql_protocol.deep_fingerprint failed: %s; falling back",
-                  e)
+    except Exception as e:  # noqa: BLE001
+        log.warning("mysql_protocol.deep_fingerprint %s:%d crashed: %s; "
+                    "falling back to handshake-only", host, port, e)
+        _notice("MySQL deep fingerprint crashed (" + type(e).__name__
+                + "); fell back to handshake-only parsing", "warning",
+                target=host)
 
     # Fallback — minimal handshake parser (no auth, no query)
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        data = sock.recv(256)
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            data = sock.recv(256)
     except (socket.timeout, OSError) as e:
         log.debug("mysql fingerprint %s:%d failed: %s", host, port, e)
         return None
@@ -92,11 +182,13 @@ def fingerprint_mysql(host: str, port: int = 3306,
     }
     # If creds given, try to actually log in + run SELECT VERSION()
     if username and password:
+        conn = None
         try:
             import pymysql  # type: ignore
             conn = pymysql.connect(
                 host=host, port=port, user=username, password=password,
-                connect_timeout=timeout, read_timeout=timeout
+                connect_timeout=timeout, read_timeout=timeout,
+                write_timeout=timeout,
             )
             cur = conn.cursor()
             cur.execute("SELECT VERSION()")
@@ -110,11 +202,15 @@ def fingerprint_mysql(host: str, port: int = 3306,
                 out["auth_user"] = row[0]
                 out["server_hostname"] = row[1]
                 out["build_comment"] = row[2]
-            conn.close()
         except ImportError:
             log.debug("pymysql not installed — skipping auth phase")
-        except Exception as e:
+            _notice("pymysql not installed — MySQL authenticated "
+                    "fingerprint skipped (handshake data only)", "warning",
+                    target=host)
+        except Exception as e:  # noqa: BLE001
             out["auth_error"] = str(e)
+        finally:
+            _close_quietly(conn)
     return out
 
 
@@ -131,27 +227,28 @@ def fingerprint_postgres(host: str, port: int = 5432,
     """
     out: dict = {"product": "postgresql"}
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        # Send a SSLRequest first to detect TLS-required
-        sock.sendall(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")
-        resp = sock.recv(1)
-        if resp == b"S":
-            out["tls_supported"] = True
-        elif resp == b"N":
-            out["tls_supported"] = False
-        # Send startup packet (protocol 3.0) with user=explotica_probe
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            # Send a SSLRequest first to detect TLS-required
+            sock.sendall(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")
+            resp = sock.recv(1)
+            if resp == b"S":
+                out["tls_supported"] = True
+            elif resp == b"N":
+                out["tls_supported"] = False
+            # Send startup packet (protocol 3.0) with user=explotica_probe
     except (socket.timeout, OSError) as e:
         log.debug("postgres pre-auth %s:%d failed: %s", host, port, e)
         return None
 
     if username and password:
+        conn = None
         try:
             import psycopg2  # type: ignore
+            # libpq treats connect_timeout=0 as "wait forever" — never pass 0.
             conn = psycopg2.connect(
                 host=host, port=port, user=username, password=password,
-                dbname=database, connect_timeout=int(timeout),
+                dbname=database, connect_timeout=max(1, int(timeout)),
             )
             cur = conn.cursor()
             cur.execute("SELECT version()")
@@ -172,11 +269,14 @@ def fingerprint_postgres(host: str, port: int = 5432,
             cur.execute("SELECT extname, extversion FROM pg_extension")
             out["extensions"] = [{"name": r[0], "version": r[1]}
                                   for r in cur.fetchall()]
-            conn.close()
         except ImportError:
             log.debug("psycopg2 not installed — skipping auth phase")
-        except Exception as e:
+            _notice("psycopg2 not installed — PostgreSQL authenticated "
+                    "fingerprint skipped", "warning", target=host)
+        except Exception as e:  # noqa: BLE001
             out["auth_error"] = str(e)
+        finally:
+            _close_quietly(conn)
 
     if not out.get("version") and not out.get("tls_supported"):
         return None  # Got no useful data
@@ -208,9 +308,12 @@ def fingerprint_mssql(host: str, port: int = 1433,
             return result
     except ImportError:
         log.debug("mssql_protocol unavailable; using minimal fallback")
-    except Exception as e:
-        log.debug("mssql_protocol.deep_fingerprint failed: %s; falling back",
-                  e)
+    except Exception as e:  # noqa: BLE001
+        log.warning("mssql_protocol.deep_fingerprint %s:%d crashed: %s; "
+                    "falling back to pre-login scan", host, port, e)
+        _notice("MSSQL deep fingerprint crashed (" + type(e).__name__
+                + "); fell back to pre-login parsing", "warning",
+                target=host)
 
     # Fallback — minimal pre-login byte scan
     # Build minimal pre-login packet
@@ -220,11 +323,10 @@ def fingerprint_mssql(host: str, port: int = 1433,
                           0x12, 0x01, 8 + len(payload), 0x0000, 0x00, 0x00)
     pkt = header + payload
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(pkt)
-        resp = sock.recv(512)
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(pkt)
+            resp = sock.recv(512)
     except (socket.timeout, OSError) as e:
         log.debug("mssql pre-login %s:%d failed: %s", host, port, e)
         return None
@@ -233,35 +335,16 @@ def fingerprint_mssql(host: str, port: int = 1433,
     # Find the version option block (option type 0x00, then offset+length)
     # The first byte after the header is the option list start
     out: dict = {"product": "mssql"}
-    # Parse version — bytes [major][minor][build_high][build_low][build_revision]
-    # Locate by scanning for an "option type 0x00" entry
-    body = resp[8:]
-    for i in range(len(body) - 5):
-        if body[i] == 0x00:
-            # Next 4 bytes: offset (big-endian short) + length
-            try:
-                offset = (body[i + 1] << 8) | body[i + 2]
-                length = (body[i + 3] << 8) | body[i + 4]
-                if length >= 6:
-                    version_bytes = body[offset:offset + 6]
-                    major, minor, build = (
-                        version_bytes[0],
-                        version_bytes[1],
-                        (version_bytes[2] << 8) | version_bytes[3],
-                    )
-                    out["version_raw"] = f"{major}.{minor}.{build}"
-                    out["version"] = f"{major}.{minor}.{build}"
-                    out["product_friendly"] = _mssql_friendly_name(major, minor)
-                    break
-            except Exception:
-                continue
+    out.update(_parse_prelogin_version(resp))
 
     if username and password:
+        conn = None
         try:
             import pymssql  # type: ignore
             conn = pymssql.connect(server=host, port=port,
                                      user=username, password=password,
-                                     timeout=int(timeout))
+                                     timeout=max(1, int(timeout)),
+                                     login_timeout=max(1, int(timeout)))
             cur = conn.cursor()
             cur.execute("SELECT @@VERSION")
             row = cur.fetchone()
@@ -274,16 +357,53 @@ def fingerprint_mssql(host: str, port: int = 1433,
                 out["auth_user"] = row[0]
                 out["server_name"] = row[1]
                 out["database"] = row[2]
-            conn.close()
         except ImportError:
             log.debug("pymssql not installed — skipping auth phase")
-        except Exception as e:
+            _notice("pymssql not installed — MSSQL authenticated "
+                    "fingerprint skipped (pre-login data only)", "warning",
+                    target=host)
+        except Exception as e:  # noqa: BLE001
             out["auth_error"] = str(e)
+        finally:
+            _close_quietly(conn)
 
     if not out.get("version"):
         return None
     out["cpe_vendor"] = "microsoft"
     out["cpe_product"] = "sql_server"
+    return out
+
+
+def _parse_prelogin_version(resp: bytes) -> dict:
+    """Scan a TDS PRELOGIN response for the VERSION option.
+
+    Every offset/length comes from the server, so each is bounds-checked;
+    an unparseable reply yields {} rather than an exception.
+    """
+    out: dict = {}
+    # Parse version — bytes [major][minor][build_high][build_low][build_revision]
+    # Locate by scanning for an "option type 0x00" entry
+    body = resp[8:]
+    for i in range(len(body) - 5):
+        if body[i] != 0x00:
+            continue
+        # Next 4 bytes: offset (big-endian short) + length
+        offset = (body[i + 1] << 8) | body[i + 2]
+        length = (body[i + 3] << 8) | body[i + 4]
+        if length < 6:
+            continue
+        version_bytes = body[offset:offset + 6]
+        if len(version_bytes) < 4:
+            continue        # offset points past the end of the reply
+        major, minor, build = (
+            version_bytes[0],
+            version_bytes[1],
+            (version_bytes[2] << 8) | version_bytes[3],
+        )
+        out["version_raw"] = f"{major}.{minor}.{build}"
+        out["version"] = f"{major}.{minor}.{build}"
+        out["product_friendly"] = _mssql_friendly_name(major, minor)
+        break
     return out
 
 
@@ -316,11 +436,10 @@ def fingerprint_oracle(host: str, port: int = 1521,
            b"\x00\x00\x00\x00"
            b"(CONNECT_DATA=(COMMAND=VERSION))")
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(pkt)
-        resp = sock.recv(2048)
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(pkt)
+            resp = sock.recv(2048)
     except (socket.timeout, OSError) as e:
         log.debug("oracle TNS %s:%d failed: %s", host, port, e)
         return None
@@ -351,22 +470,35 @@ def fingerprint_mongodb(host: str, port: int = 27017,
     without auth on misconfigured deployments (the famous MongoDB CVE pattern)."""
     out: dict = {"product": "mongodb"}
     # Try the pymongo path first
+    client = None
     try:
         import pymongo  # type: ignore
         if username and password:
             uri = f"mongodb://{username}:{password}@{host}:{port}/admin"
         else:
             uri = f"mongodb://{host}:{port}/"
-        client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=int(timeout * 1000))
+        timeout_ms = max(1, int(timeout * 1000))
+        # directConnection: never follow the replica-set host list the server
+        # advertises (those hosts were not given to us / may be out of scope).
+        # connect/socket timeouts: pymongo's default socketTimeoutMS is None
+        # (block forever) once a server has been selected.
+        client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=timeout_ms,
+                                     connectTimeoutMS=timeout_ms,
+                                     socketTimeoutMS=timeout_ms,
+                                     directConnection=True)
         info = client.admin.command("buildInfo")
-        out["version"] = info.get("version", "")
-        out["version_raw"] = info.get("version", "")
+        if not isinstance(info, dict):
+            info = {}
+        version = info.get("version", "")
+        out["version"] = version if isinstance(version, str) else str(version)
+        out["version_raw"] = out["version"]
         out["modules"] = info.get("modules", [])
-        out["openssl"] = info.get("openssl", {}).get("running", "")
+        openssl = info.get("openssl")
+        out["openssl"] = (openssl.get("running", "")
+                          if isinstance(openssl, dict) else "")
         out["auth_used"] = bool(username and password)
         # List databases — if we got this far without auth on a prod DB, that's a finding
         out["databases"] = client.list_database_names()
-        client.close()
     except ImportError:
         # Raw protocol fallback — send OP_QUERY directly
         log.debug("pymongo not installed; trying raw protocol")
@@ -386,11 +518,11 @@ def fingerprint_mongodb(host: str, port: int = 27017,
                                   1,               # request ID
                                   0,               # response_to
                                   2004)            # OP_QUERY
-            sock = socket.create_connection((host, port), timeout=timeout)
-            sock.settimeout(timeout)
-            sock.sendall(header + body)
-            resp = sock.recv(4096)
-            sock.close()
+            with socket.create_connection((host, port),
+                                          timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(header + body)
+                resp = sock.recv(4096)
             if resp and b"version" in resp:
                 m = re.search(rb"version\x00.{4}(\d+\.\d+\.\d+)", resp)
                 if m:
@@ -399,11 +531,13 @@ def fingerprint_mongodb(host: str, port: int = 27017,
         except (socket.timeout, OSError) as e:
             log.debug("mongodb raw protocol failed: %s", e)
             return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.debug("mongodb auth/connect failed: %s", e)
         if not out.get("version"):
             return None
         out["auth_error"] = str(e)
+    finally:
+        _close_quietly(client)
 
     if not out.get("version"):
         return None
@@ -419,24 +553,20 @@ def fingerprint_redis(host: str, port: int = 6379,
     """Redis. Send 'INFO server' — no auth needed if Redis is misconfigured.
     With password, AUTH first."""
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        if password:
-            auth_cmd = (
-                f"*2\r\n$4\r\nAUTH\r\n${len(password)}\r\n{password}\r\n"
-            )
-            sock.sendall(auth_cmd.encode())
-            sock.recv(128)  # +OK or -ERR
-        sock.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
-        data = b""
-        while len(data) < 4096:
-            chunk = sock.recv(2048)
-            if not chunk:
-                break
-            data += chunk
-            if b"\r\n\r\n" in data:
-                break
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            if password:
+                auth_cmd = (
+                    f"*2\r\n$4\r\nAUTH\r\n${len(password)}\r\n{password}\r\n"
+                )
+                sock.sendall(auth_cmd.encode())
+                sock.recv(128)  # +OK or -ERR
+            sock.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
+            # Bounded read: byte cap AND an overall deadline (a slow-drip
+            # server could otherwise keep each recv just under `timeout`).
+            data = _recv_until(sock, cap=_MAX_REDIS_INFO,
+                               deadline=time.monotonic() + 2 * timeout,
+                               stop=b"\r\n\r\n")
     except (socket.timeout, OSError) as e:
         log.debug("redis %s:%d failed: %s", host, port, e)
         return None
@@ -471,17 +601,19 @@ def fingerprint_memcached(host: str, port: int = 11211,
     """Memcached. Send 'version\r\n' — server replies with version string.
     Memcached has no auth (until SASL was bolted on for v1.4.3+)."""
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(b"version\r\n")
-        resp = sock.recv(128)
-        sock.close()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(b"version\r\n")
+            resp = sock.recv(128)
     except (socket.timeout, OSError) as e:
         log.debug("memcached %s:%d failed: %s", host, port, e)
         return None
     if not resp.startswith(b"VERSION"):
         return None
-    version = resp.decode("utf-8", "replace").split()[1].strip()
+    fields = resp.decode("utf-8", "replace").split()
+    if len(fields) < 2:
+        return None          # "VERSION" with no version token — unparseable
+    version = fields[1].strip()
     return {
         "product": "memcached",
         "version": version,
@@ -511,17 +643,25 @@ def fingerprint_elasticsearch(host: str, port: int = 9200,
         req.add_header("Authorization", f"Basic {creds}")
     try:
         import ssl as _ssl
+        # Per-connection unverified context (never the global default).
         ctx = _ssl._create_unverified_context() if use_tls else None
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            body = resp.read()
+        _hdrs, body, truncated = _http_get(req, timeout=timeout, context=ctx)
+        if truncated:
+            log.debug("elasticsearch %s:%d: body exceeds %d bytes", host,
+                      port, _MAX_HTTP_BODY)
+            return None
         info = json.loads(body)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — incl. RecursionError on hostile JSON
         log.debug("elasticsearch %s:%d failed: %s", host, port, e)
         return None
+    if not isinstance(info, dict):
+        return None
     ver = info.get("version", {})
-    if not ver:
+    if not ver or not isinstance(ver, dict):
         return None
     distro = ver.get("distribution", "elasticsearch")  # opensearch uses "opensearch"
+    if not isinstance(distro, str):
+        distro = "elasticsearch"
     return {
         "product": distro,
         "version": ver.get("number", ""),
@@ -545,19 +685,22 @@ def fingerprint_couchdb(host: str, port: int = 5984,
     url = f"{scheme}://{host}:{port}/"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            info = json.loads(resp.read())
-    except Exception as e:
+        _hdrs, body, truncated = _http_get(req, timeout=timeout)
+        if truncated:
+            return None
+        info = json.loads(body)
+    except Exception as e:  # noqa: BLE001 — incl. RecursionError on hostile JSON
         log.debug("couchdb %s:%d failed: %s", host, port, e)
         return None
-    if not info.get("couchdb"):
+    if not isinstance(info, dict) or not info.get("couchdb"):
         return None
+    vendor = info.get("vendor")
     return {
         "product": "couchdb",
         "version": info.get("version", ""),
         "version_raw": info.get("version", ""),
         "uuid": info.get("uuid"),
-        "vendor": info.get("vendor", {}).get("name"),
+        "vendor": vendor.get("name") if isinstance(vendor, dict) else None,
         "cpe_vendor": "apache",
         "cpe_product": "couchdb",
     }
@@ -572,9 +715,10 @@ def fingerprint_influxdb(host: str, port: int = 8086,
     url = f"{scheme}://{host}:{port}/ping"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            version = (resp.headers.get("X-Influxdb-Version") or
-                       resp.headers.get("X-Influxdb-Build"))
+        # Headers only — read(0) leaves the (unbounded) body unread.
+        hdrs, _body, _trunc = _http_get(req, timeout=timeout, cap=0)
+        version = (hdrs.get("X-Influxdb-Version") or
+                   hdrs.get("X-Influxdb-Build"))
     except Exception as e:
         log.debug("influxdb %s:%d failed: %s", host, port, e)
         return None
@@ -715,9 +859,12 @@ def fingerprint_port(host: str, port: int, *,
     if not creds_to_try:
         try:
             return fn(host, port=port, timeout=timeout)
-        except Exception as e:
-            log.debug("db_fingerprint %s:%d (%s) crashed: %s",
-                      host, port, product, e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("db_fingerprint %s:%d (%s) crashed: %s",
+                        host, port, product, e)
+            _notice(f"{product} fingerprint crashed on port {port} "
+                    f"({type(e).__name__}: {str(e)[:120]}) — no result",
+                    "error", target=host)
             return None
 
     # Multi-credential try-in-order
@@ -731,11 +878,15 @@ def fingerprint_port(host: str, port: int, *,
             kwargs["database"] = c["database"]
         try:
             result = fn(host, port=port, **kwargs)
-        except Exception as e:
-            log.debug("db_fingerprint %s:%d (%s) cred '%s' crashed: %s",
-                      host, port, product,
-                      (c.get("_cred_set") or {}).get("label", "?"), e)
+        except Exception as e:  # noqa: BLE001
             cs = c.get("_cred_set")
+            # CredentialSet is a dataclass (no .get) — use getattr.
+            label = getattr(cs, "label", "") or "?"
+            log.warning("db_fingerprint %s:%d (%s) cred '%s' crashed: %s",
+                        host, port, product, label, e)
+            _notice(f"{product} fingerprint crashed on port {port} "
+                    f"({type(e).__name__}: {str(e)[:120]})", "error",
+                    target=host)
             if cs is not None:
                 cs.record_failure()
             continue
@@ -798,7 +949,10 @@ def cve_lookup_for_databases(host: str, ports: list[Port],
                     if c.id not in existing_ids:
                         by_num[port_num].cves.append(c)
                         total += 1
-        except Exception as e:
-            log.debug("db CVE lookup failed for %s/%s/%s: %s",
-                      vendor, product, version, e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("db CVE lookup failed for %s/%s/%s: %s",
+                        vendor, product, version, e)
+            _notice(f"CVE lookup for {vendor}/{product} {version} failed "
+                    f"({type(e).__name__}) — CVE list incomplete", "warning",
+                    target=host)
     return total

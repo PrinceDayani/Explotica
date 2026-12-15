@@ -28,10 +28,19 @@ from __future__ import annotations
 
 import logging
 import socket
-import struct
+import time
 from typing import Iterator, Optional
 
 log = logging.getLogger(__name__)
+
+# ── Robustness limits ───────────────────────────────────────────────────
+# SNMP integers are at most 64-bit (Counter64); OID sub-identifiers are at
+# most 32-bit in practice (we allow up to 10 base-128 bytes = 70 bits). Larger
+# values are malformed — and turning a multi-kilobyte integer into text raises
+# ValueError (int->str digit limit) or burns quadratic CPU.
+_MAX_INT_BYTES = 9            # 64-bit unsigned + sign octet
+_MAX_ARC_BYTES = 10
+DEFAULT_WALK_SECONDS = 300.0  # hard wall-clock cap for one walk
 
 
 # ── BER type tags ───────────────────────────────────────────────────────
@@ -164,22 +173,38 @@ def decode_integer(value: bytes) -> int:
 
 
 def decode_oid(value: bytes) -> str:
-    """Decode a BER-encoded OID back to a dotted string."""
+    """Decode a BER-encoded OID back to a dotted string.
+
+    Returns "" for empty or malformed input (a sub-identifier longer than
+    _MAX_ARC_BYTES base-128 bytes) — never raises.
+    """
     if not value:
         return ""
     first = value[0]
     parts = [first // 40, first % 40]
     n = 0
+    arc_len = 0
     for b in value[1:]:
         n = (n << 7) | (b & 0x7f)
+        arc_len += 1
+        if arc_len > _MAX_ARC_BYTES:
+            return ""
         if not (b & 0x80):
             parts.append(n)
             n = 0
+            arc_len = 0
     return ".".join(str(p) for p in parts)
 
 
 def decode_value(tag: int, value: bytes):
-    """Decode a varbind value to a Python type based on tag."""
+    """Decode a varbind value to a Python type based on tag.
+
+    Over-long numeric encodings (malformed) are returned as raw bytes, like
+    unknown tags, rather than as unprintable giant integers.
+    """
+    if (tag in (TAG_INTEGER, TAG_COUNTER32, TAG_GAUGE32, TAG_TIMETICKS,
+                TAG_COUNTER64) and len(value) > _MAX_INT_BYTES):
+        return value
     if tag == TAG_INTEGER:
         return decode_integer(value)
     if tag == TAG_OCTET_STR:
@@ -235,7 +260,18 @@ def _build_message(community: str, version: int, pdu_type: int,
 
 
 def _parse_response(data: bytes) -> Optional[dict]:
-    """Parse an SNMP Response and return {error_status, error_index, varbinds}."""
+    """Parse an SNMP Response and return {error_status, error_index, varbinds}.
+
+    Returns None for anything unparseable — never raises on agent bytes.
+    """
+    try:
+        return _parse_response_inner(data)
+    except (IndexError, ValueError, TypeError) as e:
+        log.debug("snmp: unparseable response (%s)", e)
+        return None
+
+
+def _parse_response_inner(data: bytes) -> Optional[dict]:
     tag, body, _ = decode_tlv(data, 0)
     if tag != TAG_SEQUENCE:
         return None
@@ -250,6 +286,9 @@ def _parse_response(data: bytes) -> Optional[dict]:
     _, err_status_val, offset = decode_tlv(pdu_body, offset)
     _, err_index_val, offset = decode_tlv(pdu_body, offset)
     _, varbind_list_val, _ = decode_tlv(pdu_body, offset)
+    if max(len(req_id_val), len(err_status_val),
+           len(err_index_val)) > _MAX_INT_BYTES:
+        return None   # malformed header integers
     varbinds: list[tuple[str, object]] = []
     vb_offset = 0
     while vb_offset < len(varbind_list_val):
@@ -259,11 +298,13 @@ def _parse_response(data: bytes) -> Optional[dict]:
         inner = 0
         _, oid_val, inner = decode_tlv(vb_data, inner)
         val_tag, val_data, _ = decode_tlv(vb_data, inner)
+        oid_str = decode_oid(oid_val)
+        if oid_val and not oid_str:
+            return None   # malformed OID — the whole PDU is suspect
         # Skip end-of-MIB-view markers (tag 0x82)
         if val_tag == 0x82:
-            varbinds.append((decode_oid(oid_val), "<endOfMibView>"))
+            varbinds.append((oid_str, "<endOfMibView>"))
             continue
-        oid_str = decode_oid(oid_val)
         py_val = decode_value(val_tag, val_data)
         varbinds.append((oid_str, py_val))
     return {
@@ -291,18 +332,44 @@ def get(host: str, oid: str, *, port: int = 161,
     return parsed["varbinds"][0]
 
 
+def _oid_key(oid: str) -> tuple:
+    try:
+        return tuple(int(p) for p in oid.strip(".").split(".") if p)
+    except ValueError:
+        return ()
+
+
+def _walk_notice(host: str, root_oid: str, why: str) -> None:
+    msg = "SNMP walk of " + root_oid + " stopped early: " + why + \
+          " — results are incomplete"
+    log.warning("%s (host %s)", msg, host)
+    try:
+        from ..core.notices import add_notice
+        add_notice("snmp", msg, "warning", target=host)
+    except Exception:  # noqa: BLE001 — reporting must never break the walk
+        pass
+
+
 def walk(host: str, root_oid: str, *, port: int = 161,
           community: str = "public", version: int = 1,
           timeout: float = 3.0, retries: int = 2,
-          max_oids: int = 5000) -> Iterator[tuple[str, object]]:
+          max_oids: int = 5000,
+          max_seconds: float = DEFAULT_WALK_SECONDS
+          ) -> Iterator[tuple[str, object]]:
     """Iterative SNMP walk via GetNextRequest. Yields (oid, value).
 
-    Stops when next OID is outside the root subtree or on end-of-MIB.
+    Stops when next OID is outside the root subtree or on end-of-MIB; also
+    stops (with a warning notice) if the agent returns a non-increasing OID
+    (a loop) or the walk exceeds `max_seconds` of wall-clock time.
     """
     current = root_oid
     request_id = 1
     seen = 0
+    deadline = time.monotonic() + max_seconds
     while seen < max_oids:
+        if time.monotonic() > deadline:
+            _walk_notice(host, root_oid, f"exceeded {max_seconds:.0f}s limit")
+            return
         msg = _build_message(community, version, PDU_GET_NEXT,
                               request_id, [current])
         resp = _send_recv(host, port, msg, timeout=timeout, retries=retries)
@@ -320,6 +387,10 @@ def walk(host: str, root_oid: str, *, port: int = 161,
             return
         if value == "<endOfMibView>":
             return
+        if seen and _oid_key(oid) <= _oid_key(current):
+            _walk_notice(host, root_oid, "agent returned a non-increasing "
+                         "OID (" + oid + ")")
+            return
         yield (oid, value)
         current = oid
         seen += 1
@@ -328,16 +399,22 @@ def walk(host: str, root_oid: str, *, port: int = 161,
 def bulk_walk(host: str, root_oid: str, *, port: int = 161,
                 community: str = "public", timeout: float = 3.0,
                 retries: int = 2, max_repetitions: int = 20,
-                max_oids: int = 5000) -> Iterator[tuple[str, object]]:
+                max_oids: int = 5000,
+                max_seconds: float = DEFAULT_WALK_SECONDS
+                ) -> Iterator[tuple[str, object]]:
     """SNMP v2c GetBulkRequest walk — fewer round-trips than walk().
 
     Sends GetBulk with max_repetitions=20 per request; iterates until
-    we leave the subtree.
+    we leave the subtree. Loop/deadline protection as in walk().
     """
     current = root_oid
     request_id = 1
     seen = 0
+    deadline = time.monotonic() + max_seconds
     while seen < max_oids:
+        if time.monotonic() > deadline:
+            _walk_notice(host, root_oid, f"exceeded {max_seconds:.0f}s limit")
+            return
         msg = _build_message(community, 1, PDU_GET_BULK,
                               request_id, [current],
                               non_repeaters=0,
@@ -354,6 +431,10 @@ def bulk_walk(host: str, root_oid: str, *, port: int = 161,
             if not oid.startswith(root_oid + ".") and oid != root_oid:
                 return
             if value == "<endOfMibView>":
+                return
+            if seen and _oid_key(oid) <= _oid_key(current):
+                _walk_notice(host, root_oid, "agent returned a non-increasing "
+                             "OID (" + oid + ")")
                 return
             yield (oid, value)
             current = oid

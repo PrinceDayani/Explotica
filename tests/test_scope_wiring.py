@@ -13,10 +13,20 @@ from explotica.safety_kit.safety import Scope, set_active_scope
 
 
 @pytest.fixture(autouse=True)
-def cleanup_scope():
-    """Reset active scope after each test."""
+def cleanup_scope(monkeypatch):
+    """Offline + isolated: no real DNS, fresh notices, scope reset after."""
+    import socket
+
+    from explotica.core import notices
+
+    def no_dns(*a, **k):
+        raise socket.gaierror(socket.EAI_NONAME, "offline test")
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, name, no_dns)
+    notices.reset()
     yield
     set_active_scope(None)
+    notices.reset()
 
 
 class TestOSINTScopeEnforcement:

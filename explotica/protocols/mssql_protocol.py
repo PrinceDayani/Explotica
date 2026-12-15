@@ -26,6 +26,7 @@ import logging
 import socket
 import ssl
 import struct
+import time
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -92,30 +93,50 @@ def mssql_friendly_name(major: int, minor: int) -> str:
 
 
 # ── Wire helpers ────────────────────────────────────────────────────────
-def _read_n(sock, n: int, timeout: float = 8.0) -> Optional[bytes]:
-    sock.settimeout(timeout)
-    buf = b""
-    while len(buf) < n:
+def _read_n(sock, n: int, timeout: float = 8.0, *,
+            deadline: Optional[float] = None) -> Optional[bytes]:
+    """Read exactly n bytes. None on close/timeout or once `deadline`
+    (time.monotonic()) passes — a drip-feeding peer can't stall us forever."""
+    if deadline is None:
+        deadline = time.monotonic() + max(timeout, 0.1) * 4
+    buf = bytearray()
+    try:
+        while len(buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.debug("mssql: read deadline exceeded")
+                return None
+            try:
+                sock.settimeout(min(timeout, remaining))
+                chunk = sock.recv(min(n - len(buf), 65536))
+            except (socket.timeout, OSError):
+                return None
+            if not chunk:
+                return None
+            buf += chunk
+        return bytes(buf)
+    finally:
         try:
-            chunk = sock.recv(n - len(buf))
-        except (socket.timeout, OSError):
-            return None
-        if not chunk:
-            return None
-        buf += chunk
-    return buf
+            sock.settimeout(timeout)
+        except OSError:
+            pass
 
 
 def _read_tds_packet(sock, timeout: float = 8.0) -> Optional[tuple[int, bytes]]:
-    """Read one TDS packet. Returns (type, body) or None."""
-    header = _read_n(sock, 8, timeout=timeout)
+    """Read one TDS packet. Returns (type, body) or None.
+
+    The 16-bit length field caps a packet at 64 KiB, so no extra size cap is
+    needed; one deadline covers header + body.
+    """
+    deadline = time.monotonic() + max(timeout, 0.1) * 4
+    header = _read_n(sock, 8, timeout=timeout, deadline=deadline)
     if not header:
         return None
     pkt_type, status, length = struct.unpack(">BBH", header[:4])
     body_len = length - 8
     if body_len <= 0:
         return (pkt_type, b"")
-    body = _read_n(sock, body_len, timeout=timeout)
+    body = _read_n(sock, body_len, timeout=timeout, deadline=deadline)
     if body is None:
         return None
     return (pkt_type, body)
@@ -479,26 +500,40 @@ class MSSQLConnection:
         except (socket.timeout, OSError) as e:
             self.last_error = {"message": "connect: " + str(e)}
             return False
+        ok = False
+        try:
+            ok = self._prelogin()
+        finally:
+            if not ok:
+                self.close()   # don't leak the socket on any failure path
+        return ok
+
+    def _prelogin(self) -> bool:
         # Send PRELOGIN
         pkt = build_prelogin_packet()
         if not _write_tds_packet(self.sock, TDS_TYPE_PRELOGIN, pkt):
+            self.last_error = {"message": "PRELOGIN write failed"}
             return False
         resp = _read_tds_packet(self.sock, timeout=self.timeout)
         if not resp:
+            self.last_error = {"message": "no PRELOGIN response"}
             return False
         _, body = resp
         self.prelogin = parse_prelogin_response(body)
         if not self.prelogin:
+            self.last_error = {"message": "unparseable PRELOGIN response"}
             return False
         # If server requires encryption, upgrade socket
         if self.prelogin.get("encryption") == ENCRYPT_REQ:
             try:
+                # Per-connection context; verification is off because SQL
+                # Server certs are usually self-signed. Never global.
                 ctx = ssl._create_unverified_context()
                 self.sock = ctx.wrap_socket(
                     self.sock, server_hostname=self.host
                 )
                 self.encryption_negotiated = True
-            except (ssl.SSLError, OSError) as e:
+            except (ssl.SSLError, OSError, ValueError) as e:
                 self.last_error = {"message": "TLS upgrade failed: " + str(e)}
                 return False
         return True
@@ -565,8 +600,16 @@ def deep_fingerprint(host: str, port: int = 1433,
     With creds: LOGIN7 → SELECT @@VERSION → grants → enumerated databases.
     """
     conn = MSSQLConnection(host, port=port, timeout=timeout)
-    if not conn.connect():
-        return None
+    try:
+        if not conn.connect():
+            return None
+        return _deep_fingerprint(conn, username, password, database)
+    finally:
+        conn.close()
+
+
+def _deep_fingerprint(conn: "MSSQLConnection", username: Optional[str],
+                      password: Optional[str], database: str) -> dict:
     pre = conn.prelogin or {}
     out: dict = {
         "product": "mssql",
@@ -601,5 +644,4 @@ def deep_fingerprint(host: str, port: int = 1433,
                 out["loginack_product"] = conn.loginack.get("program_name")
         else:
             out["auth_error"] = conn.last_error
-    conn.close()
     return out

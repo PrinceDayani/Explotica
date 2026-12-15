@@ -41,9 +41,40 @@ from __future__ import annotations
 import logging
 import re
 import socket
+import time
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+_NOTICE_SOURCE = "ssh_creds"
+# Remote command output is attacker-controlled: cap what we buffer, bound the
+# total time a command may stream, and keep regex inputs short.
+_MAX_CMD_OUTPUT = 8 * 1024 * 1024     # dpkg -l / rpm -qa on big hosts ~1-2 MiB
+_MAX_STDERR_LOG = 200
+_CMD_BUDGET_FACTOR = 8.0              # total budget = max(timeout*8, 60 s)
+_CMD_BUDGET_MIN = 60.0
+# Package lines are short; the name/version regexes below backtrack
+# quadratically on long hostile lines, so longer lines are skipped.
+_MAX_PKG_LINE = 1024
+# `show version` is a few KiB; the version is in the first lines. The
+# DOTALL lazy searches are O(n*occurrences) on hostile text.
+_MAX_SHOW_VERSION = 16 * 1024
+
+
+def _notice(message: str, level: str = "warning",
+            target: Optional[str] = None) -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice(_NOTICE_SOURCE, message, level, target=target)
+    except Exception:  # noqa: BLE001 — reporting must never break a probe
+        pass
+
+
+def _peer(client) -> Optional[str]:
+    try:
+        return str(client.get_transport().getpeername()[0])
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def paramiko_available() -> bool:
@@ -64,33 +95,114 @@ def _ssh_connect(host: str, port: int = 22, *,
     import paramiko
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(
-        host, port=port,
-        username=username,
-        password=password,
-        key_filename=key_filename,
-        timeout=timeout,
-        banner_timeout=timeout,
-        auth_timeout=timeout,
-        look_for_keys=(key_filename is None and password is None),
-        allow_agent=(key_filename is None and password is None),
-    )
+    try:
+        client.connect(
+            host, port=port,
+            username=username,
+            password=password,
+            key_filename=key_filename,
+            timeout=timeout,
+            banner_timeout=timeout,
+            auth_timeout=timeout,
+            look_for_keys=(key_filename is None and password is None),
+            allow_agent=(key_filename is None and password is None),
+        )
+    except BaseException:
+        # A failed auth leaves the transport thread running — close it.
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     return client
 
 
-def _run_cmd(client, cmd: str, timeout: float = 15.0) -> Optional[str]:
-    """Run a command, return stdout (or None on failure)."""
+def _read_channel(channel, *, cap: int, deadline: float,
+                  per_recv: float) -> tuple[bytes, bool]:
+    """Read a channel's stdout to EOF, at most `cap` bytes, before `deadline`.
+
+    Returns (data, truncated). Raises socket.timeout when the deadline (or a
+    single recv) expires before EOF — same failure mode as stdout.read().
+    """
+    buf = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("command output deadline exceeded")
+        channel.settimeout(min(per_recv, remaining))
+        chunk = channel.recv(65536)
+        if not chunk:
+            return bytes(buf), False
+        room = cap - len(buf)
+        if len(chunk) >= room:
+            buf += chunk[:room]
+            return bytes(buf), len(chunk) > room or bool(_peek_more(channel))
+        buf += chunk
+
+
+def _peek_more(channel) -> bool:
     try:
-        _, stdout, stderr = client.exec_command(cmd, timeout=timeout)
-        out = stdout.read().decode("utf-8", errors="replace")
-        rc = stdout.channel.recv_exit_status()
+        return bool(channel.recv_ready())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wait_exit_status(channel, deadline: float) -> int:
+    """recv_exit_status() without the unbounded wait (-1 if never sent)."""
+    while True:
+        try:
+            if channel.exit_status_ready():
+                return channel.recv_exit_status()
+        except Exception:  # noqa: BLE001
+            return -1
+        if time.monotonic() >= deadline:
+            return -1
+        time.sleep(0.02)
+
+
+def _run_cmd(client, cmd: str, timeout: float = 15.0) -> Optional[str]:
+    """Run a command, return stdout (or None on failure).
+
+    Output is capped at _MAX_CMD_OUTPUT bytes and the whole command gets
+    max(timeout*8, 60 s) — `timeout` alone is only a per-recv idle limit.
+    """
+    channel = None
+    try:
+        _, stdout, _stderr = client.exec_command(cmd, timeout=timeout)
+        channel = stdout.channel
+        deadline = time.monotonic() + max(timeout * _CMD_BUDGET_FACTOR,
+                                          _CMD_BUDGET_MIN)
+        raw, truncated = _read_channel(channel, cap=_MAX_CMD_OUTPUT,
+                                       deadline=deadline, per_recv=timeout)
+        out = raw.decode("utf-8", errors="replace")
+        if truncated:
+            log.warning("ssh cmd '%s' output truncated at %d bytes",
+                        cmd, _MAX_CMD_OUTPUT)
+            _notice("remote command output exceeded "
+                    + str(_MAX_CMD_OUTPUT // (1024 * 1024))
+                    + " MiB and was truncated — package inventory may be "
+                    "incomplete", "warning", target=_peer(client))
+            return out
+        rc = _wait_exit_status(channel, min(deadline,
+                                            time.monotonic() + timeout))
         if rc != 0:
-            log.debug("ssh cmd '%s' exit=%d stderr=%s",
-                      cmd, rc, stderr.read()[:200])
+            err = b""
+            try:
+                if channel.recv_stderr_ready():
+                    err = channel.recv_stderr(_MAX_STDERR_LOG)
+            except Exception:  # noqa: BLE001
+                pass
+            log.debug("ssh cmd '%s' exit=%d stderr=%s", cmd, rc, err)
         return out
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.debug("ssh cmd '%s' crashed: %s", cmd, e)
         return None
+    finally:
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ── Package list parsers ─────────────────────────────────────────────────
@@ -142,7 +254,7 @@ def _parse_apk(out: str) -> list[dict]:
     pkgs: list[dict] = []
     for line in out.splitlines():
         line = line.strip()
-        if not line:
+        if not line or len(line) > _MAX_PKG_LINE:
             continue
         m = re.match(r"^(.*?)-(\d[\d.\-r]*[a-z0-9]*)$", line)
         if m:
@@ -206,7 +318,7 @@ def _parse_solaris_pkg(out: str) -> list[dict]:
     pkgs: list[dict] = []
     for line in out.splitlines():
         line = line.strip()
-        if not line:
+        if not line or len(line) > _MAX_PKG_LINE:
             continue
         # Strip the trailing IFO column (installed/frozen/obsolete flags)
         parts = line.split()
@@ -333,7 +445,7 @@ def _parse_freebsd_pkg(out: str) -> list[dict]:
     pkgs: list[dict] = []
     for line in out.splitlines():
         line = line.strip()
-        if not line:
+        if not line or len(line) > _MAX_PKG_LINE:
             continue
         # First whitespace-delimited token is name-version
         m = re.match(r"^([A-Za-z0-9._+-]+)-(\d[\w.]*)\s", line + " ")
@@ -352,7 +464,7 @@ def _parse_openbsd_pkg(out: str) -> list[dict]:
     pkgs: list[dict] = []
     for line in out.splitlines():
         line = line.strip()
-        if not line:
+        if not line or len(line) > _MAX_PKG_LINE:
             continue
         # name-version, possibly with flavor suffix '-flavor'
         m = re.match(r"^([A-Za-z0-9._+]+)-(\d[\w.]*)(?:-[a-z]+)?\s", line + " ")
@@ -377,9 +489,20 @@ def _parse_cisco_show_version(out: str) -> list[dict]:
       - "Cisco IOS XR Software, Version 7.3.2"
     """
     pkgs: list[dict] = []
+    out = out[:_MAX_SHOW_VERSION]
     # IOS / IOS-XE: "Version 15.2(4)S5" or "Version 16.09.04"
-    m = re.search(r"Cisco IOS\s*(?:XE|XR)?\s+Software.*?Version\s+([\d\w.()]+)",
-                  out, re.IGNORECASE | re.DOTALL)
+    # Equivalent to r"Cisco IOS\s*(?:XE|XR)?\s+Software.*?Version\s+(...)"
+    # with DOTALL, but split in two linear searches: the first header match
+    # is the only one that can succeed (later headers see a suffix of the
+    # same text), so this avoids the O(n * headers) lazy rescans.
+    m = None
+    # (?:\s*(?:XE|XR))?\s+ == \s*(?:XE|XR)?\s+ without the \s*/\s+ overlap
+    # that made long whitespace runs quadratic.
+    head = re.search(r"Cisco IOS(?:\s*(?:XE|XR))?\s+Software",
+                     out, re.IGNORECASE)
+    if head:
+        m = re.compile(r"Version\s+([\d\w.()]+)", re.IGNORECASE).search(
+            out, head.end())
     if m:
         flavor = "ios"
         if "IOS XE" in out:
@@ -395,9 +518,13 @@ def _parse_cisco_show_version(out: str) -> list[dict]:
             "vendor_hint": "cisco",
         })
         return pkgs
-    # NX-OS
-    m = re.search(r"NX-OS.*?(?:system:\s*)?version\s+([\d\w.()]+)",
-                  out, re.IGNORECASE | re.DOTALL)
+    # NX-OS — same two-stage rewrite of
+    # r"NX-OS.*?(?:system:\s*)?version\s+(...)" (DOTALL, IGNORECASE).
+    m = None
+    head = re.search(r"NX-OS", out, re.IGNORECASE)
+    if head:
+        m = re.compile(r"version\s+([\d\w.()]+)", re.IGNORECASE).search(
+            out, head.end())
     if m:
         ver = m.group(1).rstrip(",")
         pkgs.append({
@@ -414,6 +541,7 @@ def _parse_juniper_show_version(out: str) -> list[dict]:
     """Extract JunOS version. Format: 'JUNOS Software Release [21.4R3.15]'
     or 'Junos: 21.4R3-S1.6'."""
     pkgs: list[dict] = []
+    out = out[:_MAX_SHOW_VERSION]
     m = re.search(r"(?:JUNOS\s+Software\s+Release|Junos:)[\s\[]+([\d\w.\-]+)",
                   out, re.IGNORECASE)
     if m:
@@ -431,6 +559,7 @@ def _parse_juniper_show_version(out: str) -> list[dict]:
 def _parse_arista_show_version(out: str) -> list[dict]:
     """Extract Arista EOS version. 'Software image version: 4.27.3F'"""
     pkgs: list[dict] = []
+    out = out[:_MAX_SHOW_VERSION]
     m = re.search(r"Software image version:\s+([\d.]+[A-Z]?)",
                   out, re.IGNORECASE)
     if m:
@@ -448,6 +577,7 @@ def _parse_arista_show_version(out: str) -> list[dict]:
 def _parse_hp_procurve_show_version(out: str) -> list[dict]:
     """Extract HP/Aruba ProCurve version. 'Software revision : WB.16.10.0019'"""
     pkgs: list[dict] = []
+    out = out[:_MAX_SHOW_VERSION]
     m = re.search(r"Software revision\s*:\s*([\w.]+)", out, re.IGNORECASE)
     if m:
         ver = m.group(1)
@@ -828,8 +958,11 @@ def lookup_cves_for_packages(packages: list[dict],
                     "cve_count": len(cves),
                     "cves": [c.to_dict() for c in cves[:10]],
                 })
-        except Exception as e:
-            log.debug("NVD lookup failed for %s: %s", pkg["name"], e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("NVD lookup failed for %s: %s", pkg["name"], e)
+            _notice("CVE lookup crashed for an SSH-inventoried package ("
+                    + type(e).__name__ + ") — CVE list incomplete",
+                    "warning")
     return out
 
 
@@ -850,10 +983,26 @@ def credentialed_scan(host: str, port: int = 22, *,
       - cve_findings: list of packages with CVEs
       - total_cves: aggregate count
     """
+    result, _err = _credentialed_scan_impl(
+        host, port, username=username, password=password,
+        key_filename=key_filename, include_pip=include_pip,
+        max_cve_lookups=max_cve_lookups, timeout=timeout)
+    return result
+
+
+def _credentialed_scan_impl(host: str, port: int = 22, *,
+                            username: str = "root",
+                            password: Optional[str] = None,
+                            key_filename: Optional[str] = None,
+                            include_pip: bool = True,
+                            max_cve_lookups: int = 50,
+                            timeout: float = 8.0
+                            ) -> tuple[Optional[dict], Optional[str]]:
+    """credentialed_scan() that also says WHY it produced nothing."""
     if not paramiko_available():
         log.warning("paramiko not installed — credentialed scan unavailable. "
                     "Install: pip install paramiko")
-        return None
+        return None, "paramiko is not installed"
 
     try:
         client = _ssh_connect(
@@ -861,24 +1010,31 @@ def credentialed_scan(host: str, port: int = 22, *,
             password=password, key_filename=key_filename,
             timeout=timeout
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("SSH connect to %s:%d failed: %s", host, port, e)
-        return None
+        return None, type(e).__name__ + ": " + str(e)[:120]
 
     try:
         inventory = collect_inventory(client, include_pip=include_pip)
         all_pkgs = inventory["system_packages"] + inventory["pip_packages"]
         log.info("credentialed scan %s: %d packages, looking up CVEs…",
                  host, len(all_pkgs))
+        if not all_pkgs:
+            # Logged in, but nothing to match CVEs against — say so instead
+            # of letting "0 CVEs" read as a clean host.
+            _notice("SSH login succeeded but no package inventory could be "
+                    "collected (OS family: "
+                    + str(inventory.get("os_family")) + ") — host-based CVE "
+                    "coverage is missing", "warning", target=host)
         cve_findings = lookup_cves_for_packages(all_pkgs, max_cve_lookups)
         inventory["cve_findings"] = cve_findings
         inventory["total_cves"] = sum(f["cve_count"] for f in cve_findings)
         inventory["host"] = host
-        return inventory
+        return inventory, None
     finally:
         try:
             client.close()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -913,13 +1069,23 @@ def credentialed_scan_hosts(hosts: list, creds,
     if not cred_attempts:
         cred_attempts.append({"username": "root"})  # last-resort default
 
-    def scan(h):
+    def _ssh_open(h) -> bool:
         # Phase 57: SSH must be OPEN — content-aware (port 22 OR service=='ssh')
-        ssh_open = any(
+        return any(
             p.state == "open" and (p.number == 22 or p.service == "ssh")
             for p in h.ports
         )
-        if not ssh_open:
+
+    if not any(_ssh_open(h) for h in hosts):
+        return out
+    if not paramiko_available():
+        log.warning("paramiko not installed — credentialed scan unavailable")
+        _notice("paramiko is not installed — SSH credentialed scan did not "
+                "run (pip install paramiko)", "error")
+        return out
+
+    def scan(h):
+        if not _ssh_open(h):
             return (h.ip, None)
         ssh_port = next(
             (p.number for p in h.ports
@@ -931,8 +1097,9 @@ def credentialed_scan_hosts(hosts: list, creds,
             22,
         )
         # Phase 61: try each credential in vault order; record success/failure
+        last_err: Optional[str] = None
         for attempt in cred_attempts:
-            result = credentialed_scan(
+            result, last_err = _credentialed_scan_impl(
                 h.ip, port=ssh_port,
                 username=attempt["username"] or "root",
                 password=attempt.get("password"),
@@ -949,14 +1116,22 @@ def credentialed_scan_hosts(hosts: list, creds,
             cs = attempt.get("_cred_set")
             if cs is not None:
                 cs.record_failure()
+        _notice("SSH credentialed scan failed with all "
+                + str(len(cred_attempts)) + " credential(s) — host not "
+                "inventoried (" + (last_err or "unknown error") + ")",
+                "error", target=h.ip)
         return (h.ip, None)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for f in as_completed([pool.submit(scan, h) for h in hosts]):
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(scan, h): getattr(h, "ip", None) for h in hosts}
+        for f in as_completed(futs):
             try:
                 ip, data = f.result()
                 if data:
                     out[ip] = data
-            except Exception as e:
-                log.debug("credentialed worker error: %s", e)
+            except Exception as e:  # noqa: BLE001
+                log.warning("credentialed worker error: %s", e)
+                _notice("SSH credentialed scan crashed ("
+                        + type(e).__name__ + ": " + str(e)[:120] + ")",
+                        "error", target=futs[f])
     return out

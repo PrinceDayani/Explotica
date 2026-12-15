@@ -20,8 +20,10 @@ from __future__ import annotations
 import logging
 import socket
 import ssl
-import re
+import time
 from typing import Optional
+
+from ..core.notices import add_notice
 
 log = logging.getLogger(__name__)
 
@@ -174,44 +176,84 @@ TAKEOVER_FINGERPRINTS: list[dict] = (
 )
 
 
+_SOURCE = "check_takeover"
+
+# The "not found" fingerprints all sit in the first few KiB of the error
+# page; 64 KiB is generous and keeps a hostile server from streaming.
+MAX_BODY_BYTES = 64 * 1024
+
+
 def _resolve_cname(name: str, dns_server: str = "8.8.8.8",
                     timeout: float = 4.0) -> Optional[str]:
     """Return CNAME target for `name`, or None."""
     from ..enrich.dns_enum import _query, _RR_TYPES
-    answers = _query(name, _RR_TYPES["CNAME"], server=dns_server,
-                      timeout=timeout)
-    return answers[0].rstrip(".") if answers else None
+    try:
+        answers = _query(name, _RR_TYPES["CNAME"], server=dns_server,
+                          timeout=timeout)
+    except Exception as e:  # noqa: BLE001 — remote DNS bytes, any parse error
+        # dns_enum's parser can raise on a malformed reply (e.g. a
+        # compression pointer cut off at the end of the packet). Report it
+        # instead of losing the whole subdomain to a debug log line.
+        log.warning("takeover: CNAME lookup for %s failed: %s", name, e)
+        add_notice(_SOURCE, "CNAME lookup failed (unparseable DNS reply: "
+                   + type(e).__name__ + ") — takeover check not run",
+                   "warning", target=name)
+        return None
+    if not answers or not isinstance(answers[0], str):
+        return None
+    return answers[0].rstrip(".") or None
 
 
 def _http_get(host: str, *, tls: bool = False, path: str = "/",
               timeout: float = 5.0) -> Optional[bytes]:
-    """Fetch a URL — returns the response body bytes or None."""
+    """Fetch a URL — returns the response body bytes or None.
+
+    Bounded: MAX_BODY_BYTES, `timeout` per socket op, and a wall-clock
+    deadline of 3 × `timeout` for the whole read.
+    """
     port = 443 if tls else 80
+    raw: Optional[socket.socket] = None
+    sock = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        raw = socket.create_connection((host, port), timeout=timeout)
+        sock = raw
         if tls:
+            # Per-connection context: certs of dangling third-party hosts
+            # are routinely wrong, and the global default stays untouched.
             ctx = ssl._create_unverified_context()
-            sock = ctx.wrap_socket(sock, server_hostname=host)
+            sock = ctx.wrap_socket(raw, server_hostname=host)
         sock.sendall(
             f"GET {path} HTTP/1.0\r\nHost: {host}\r\n"
             f"User-Agent: explotica\r\n\r\n".encode()
         )
+        deadline = time.monotonic() + 3 * float(timeout)
         chunks: list[bytes] = []
-        while True:
+        total = 0
+        while total <= MAX_BODY_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
+                sock.settimeout(min(float(timeout), remaining))
                 ch = sock.recv(8192)
             except (socket.timeout, OSError, ssl.SSLError):
                 break
             if not ch:
                 break
             chunks.append(ch)
-            if sum(len(c) for c in chunks) > 64 * 1024:
-                break
-        sock.close()
+            total += len(ch)
         return b"".join(chunks)
-    except (socket.timeout, OSError, ssl.SSLError) as e:
+    except (socket.timeout, OSError, ssl.SSLError, ValueError) as e:
+        # ValueError: UnicodeError for a name the IDNA codec rejects.
         log.debug("takeover HTTP %s failed: %s", host, e)
         return None
+    finally:
+        for s in (sock, raw):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 def check_subdomain(subdomain: str, *, dns_server: str = "8.8.8.8",
@@ -283,13 +325,16 @@ def check_subdomains(subdomains: list[str], *, dns_server: str = "8.8.8.8",
     from concurrent.futures import ThreadPoolExecutor, as_completed
     findings: list[dict] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(check_subdomain, s, dns_server=dns_server,
-                             timeout=timeout) for s in subdomains]
+        futs = {pool.submit(check_subdomain, s, dns_server=dns_server,
+                            timeout=timeout): s for s in subdomains}
         for f in as_completed(futs):
             try:
                 r = f.result()
                 if r:
                     findings.append(r)
-            except Exception as e:
-                log.debug("takeover check error: %s", e)
+            except Exception as e:  # noqa: BLE001 — isolate per subdomain
+                log.warning("takeover check of %s failed: %s", futs[f], e)
+                add_notice(_SOURCE, "takeover check failed ("
+                           + type(e).__name__ + ") — subdomain not assessed",
+                           "error", target=str(futs[f]))
     return findings

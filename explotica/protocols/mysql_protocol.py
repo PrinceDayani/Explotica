@@ -27,11 +27,20 @@ from __future__ import annotations
 import hashlib
 import logging
 import socket
-import ssl
 import struct
+import time
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+# ── Robustness limits (hostile / broken servers) ────────────────────────
+# A fingerprinting client never needs more than this from one packet or one
+# result set; anything bigger is a misbehaving peer, not a database.
+MAX_PACKET_BYTES = 8 * 1024 * 1024        # one logical packet (incl. continuations)
+MAX_RESULT_BYTES = 8 * 1024 * 1024        # one whole COM_QUERY response
+MAX_COLUMNS = 4096                        # MySQL's own hard column limit
+MAX_ROWS = 100_000
+_RECV_CHUNK = 64 * 1024
 
 
 # ── Capability flag bits ────────────────────────────────────────────────
@@ -66,48 +75,90 @@ CHARSET_UTF8 = 33
 
 
 # ── Wire protocol packet helpers ────────────────────────────────────────
-def _read_packet(sock: socket.socket, timeout: float = 8.0) -> Optional[tuple[int, bytes]]:
+def _read_packet(sock: socket.socket, timeout: float = 8.0, *,
+                 deadline: Optional[float] = None,
+                 max_bytes: int = MAX_PACKET_BYTES,
+                 _why: Optional[list] = None
+                 ) -> Optional[tuple[int, bytes]]:
     """Read one MySQL packet. Returns (sequence_id, body) or None on error.
 
     Header: [3 bytes length][1 byte sequence id][body...]
-    Handles >16MB packets via continuation (length == 0xffffff).
+    Handles >16MB packets via continuation (length == 0xffffff), but never
+    buffers more than `max_bytes` and never runs past `deadline` (a
+    time.monotonic() value; default: 4x the per-recv timeout), so a peer that
+    drip-feeds bytes or announces endless continuations can't pin the scan.
     """
-    sock.settimeout(timeout)
-    body = b""
+    if deadline is None:
+        deadline = time.monotonic() + max(timeout, 0.1) * 4
+    body = bytearray()
     seq = 0
     try:
         while True:
-            header = _read_n(sock, 4)
+            header = _read_n(sock, 4, deadline=deadline, timeout=timeout)
             if not header:
+                if _why is not None and time.monotonic() >= deadline:
+                    _why.append("deadline")
                 return None
             pkt_len = header[0] | (header[1] << 8) | (header[2] << 16)
             seq = header[3]
             if pkt_len == 0:
-                return (seq, body)
-            chunk = _read_n(sock, pkt_len)
+                return (seq, bytes(body))
+            if len(body) + pkt_len > max_bytes:
+                log.warning("mysql: packet exceeds %d-byte cap; dropping",
+                            max_bytes)
+                if _why is not None:
+                    _why.append("size")
+                return None
+            chunk = _read_n(sock, pkt_len, deadline=deadline, timeout=timeout)
             if chunk is None or len(chunk) != pkt_len:
+                if _why is not None and time.monotonic() >= deadline:
+                    _why.append("deadline")
                 return None
             body += chunk
             if pkt_len < 0xffffff:
-                return (seq, body)
+                return (seq, bytes(body))
             # else: continuation packet — loop and append
     except (socket.timeout, OSError) as e:
         log.debug("mysql _read_packet failed: %s", e)
         return None
-
-
-def _read_n(sock: socket.socket, n: int) -> Optional[bytes]:
-    """Read exactly n bytes from socket. Returns None on partial/closed read."""
-    buf = b""
-    while len(buf) < n:
+    finally:
+        # _read_n narrows the timeout toward the deadline; restore the
+        # caller's per-operation timeout for subsequent sends.
         try:
-            chunk = sock.recv(n - len(buf))
+            sock.settimeout(timeout)
+        except OSError:
+            pass
+
+
+def _read_n(sock: socket.socket, n: int, *, deadline: Optional[float] = None,
+            timeout: Optional[float] = None) -> Optional[bytes]:
+    """Read exactly n bytes from socket. Returns None on partial/closed read
+    or when `deadline` (time.monotonic()) passes."""
+    buf = bytearray()
+    while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.debug("mysql: read deadline exceeded")
+                return None
+            try:
+                sock.settimeout(remaining if timeout is None
+                                else min(timeout, remaining))
+            except OSError:
+                return None
+        elif timeout is not None:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                return None
+        try:
+            chunk = sock.recv(min(n - len(buf), _RECV_CHUNK))
         except (socket.timeout, OSError):
             return None
         if not chunk:
             return None
         buf += chunk
-    return buf
+    return bytes(buf)
 
 
 def _write_packet(sock: socket.socket, body: bytes, seq: int) -> bool:
@@ -122,21 +173,24 @@ def _write_packet(sock: socket.socket, body: bytes, seq: int) -> bool:
 
 
 def _read_lenenc_int(data: bytes, offset: int) -> tuple[int, int]:
-    """Read a MySQL length-encoded integer. Returns (value, new_offset)."""
+    """Read a MySQL length-encoded integer. Returns (value, new_offset).
+
+    A truncated encoding yields (0, len(data)) — "nothing more to read" —
+    instead of raising, so callers degrade to empty fields.
+    """
     if offset >= len(data):
         return (0, offset)
     first = data[offset]
     if first < 0xfb:
         return (first, offset + 1)
-    if first == 0xfc:
-        return (struct.unpack("<H", data[offset + 1:offset + 3])[0], offset + 3)
-    if first == 0xfd:
-        return (data[offset + 1] | (data[offset + 2] << 8)
-                | (data[offset + 3] << 16), offset + 4)
-    if first == 0xfe:
-        return (struct.unpack("<Q", data[offset + 1:offset + 9])[0], offset + 9)
-    # 0xfb = NULL marker
-    return (0, offset + 1)
+    width = {0xfc: 2, 0xfd: 3, 0xfe: 8}.get(first)
+    if width is None:
+        # 0xfb = NULL marker (0xff is an ERR header, never a lenenc int)
+        return (0, offset + 1)
+    if offset + 1 + width > len(data):
+        return (0, len(data))
+    return (int.from_bytes(data[offset + 1:offset + 1 + width], "little"),
+            offset + 1 + width)
 
 
 def _read_lenenc_string(data: bytes, offset: int) -> tuple[bytes, int]:
@@ -160,11 +214,22 @@ def parse_handshake(body: bytes) -> Optional[dict]:
     Returns a dict with:
       protocol_version, server_version, thread_id, auth_plugin_data (salt),
       capability_flags, charset, status_flags, auth_plugin_name.
+    Returns None for anything that isn't a well-formed handshake (including
+    truncated packets) — never raises on server-supplied bytes.
     """
+    try:
+        return _parse_handshake(body)
+    except (struct.error, IndexError, ValueError) as e:
+        log.debug("mysql: unparseable handshake (%s)", e)
+        return None
+
+
+def _parse_handshake(body: bytes) -> Optional[dict]:
     if not body or body[0] != 10:
         # Protocol 9 (very old) or error
         if body and body[0] == 0xff:
-            err_code = struct.unpack("<H", body[1:3])[0]
+            err_code = (struct.unpack("<H", body[1:3])[0]
+                        if len(body) >= 3 else 0)
             msg = body[3:].decode("utf-8", "ignore")
             return {"error": True, "error_code": err_code, "message": msg}
         return None
@@ -285,6 +350,9 @@ def parse_err_packet(body: bytes) -> dict:
         0xff [error_code:2] '#' [sql_state:5] [error_message]"""
     if not body or body[0] != 0xff:
         return {"error": False}
+    if len(body) < 3:
+        return {"error": True, "error_code": 0, "sql_state": "",
+                "message": "truncated ERR packet", "category": "unparseable"}
     err_code = struct.unpack("<H", body[1:3])[0]
     sql_state = ""
     message_start = 3
@@ -366,8 +434,22 @@ def read_query_result(sock: socket.socket,
       - ERR_Packet (0xff): error
       - LOCAL_INFILE_Request (0xfb): out of scope, return error
       - column_count (lenenc int): result set; followed by columns + rows
+
+    Bounded: at most MAX_RESULT_BYTES / MAX_COLUMNS / MAX_ROWS and one overall
+    deadline for the whole response. Exceeding a bound returns None.
     """
-    pkt = _read_packet(sock, timeout=timeout)
+    deadline = time.monotonic() + max(timeout, 0.1) * 4
+    budget = [MAX_RESULT_BYTES]
+    why: list = []
+
+    def _next():
+        pkt = _read_packet(sock, timeout=timeout, deadline=deadline,
+                           max_bytes=max(0, budget[0]), _why=why)
+        if pkt is not None:
+            budget[0] -= 4 + len(pkt[1])
+        return pkt
+
+    pkt = _next()
     if not pkt:
         return None
     _, body = pkt
@@ -382,9 +464,13 @@ def read_query_result(sock: socket.socket,
 
     # Result set: first packet body = column_count (lenenc int)
     column_count, _ = _read_lenenc_int(body, 0)
+    if column_count > MAX_COLUMNS:
+        log.warning("mysql: server announced %d columns (cap %d); "
+                    "treating result as unparseable", column_count, MAX_COLUMNS)
+        return None
     columns: list[dict] = []
     for _ in range(column_count):
-        pkt = _read_packet(sock, timeout=timeout)
+        pkt = _next()
         if not pkt:
             return None
         columns.append(parse_column_def(pkt[1]))
@@ -393,8 +479,17 @@ def read_query_result(sock: socket.socket,
     # Read rows until EOF/OK
     rows: list[list] = []
     while True:
-        pkt = _read_packet(sock, timeout=timeout)
+        if len(rows) >= MAX_ROWS or budget[0] <= 0:
+            log.warning("mysql: result set exceeded row/byte cap; "
+                        "treating result as unparseable")
+            return None
+        pkt = _next()
         if not pkt:
+            if why:
+                # Stopped by our own size/time bound, not by the server
+                # finishing — don't present a truncated set as complete.
+                log.warning("mysql: result set read stopped (%s cap)", why[0])
+                return None
             break
         _, row_body = pkt
         if not row_body:
@@ -449,14 +544,25 @@ class MySQLConnection:
         pkt = _read_packet(self.sock, timeout=self.timeout)
         if not pkt:
             self.last_error = {"error": True, "message": "no handshake"}
+            self._drop()
             return False
         _, body = pkt
         self.handshake = parse_handshake(body)
         if not self.handshake or self.handshake.get("error"):
             self.last_error = self.handshake or {"error": True,
                                                     "message": "bad handshake"}
+            self._drop()
             return False
         return True
+
+    def _drop(self) -> None:
+        """Close the socket without sending COM_QUIT (no session exists)."""
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
 
     def login(self, username: str, password: str, database: str = "",
                use_ssl: bool = False) -> bool:
@@ -538,8 +644,24 @@ def deep_fingerprint(host: str, port: int = 3306,
     returns handshake-derived version + auth_plugin info + capability flags.
     """
     conn = MySQLConnection(host, port=port, timeout=timeout)
-    if not conn.connect():
+    try:
+        if not conn.connect():
+            return None
+        return _deep_fingerprint(conn, username, password, database)
+    finally:
+        conn.close()
+
+
+def _cell(rows: list, r: int, c: int):
+    """rows[r][c] or None — servers may return fewer columns than asked."""
+    try:
+        return rows[r][c]
+    except (IndexError, TypeError):
         return None
+
+
+def _deep_fingerprint(conn: "MySQLConnection", username: Optional[str],
+                      password: Optional[str], database: str) -> dict:
     hs = conn.handshake or {}
     out: dict = {
         "protocol": "mysql",
@@ -583,21 +705,20 @@ def deep_fingerprint(host: str, port: int = 3306,
             r = conn.query("SELECT VERSION(), @@hostname, @@version_comment, "
                             "CURRENT_USER(), @@version_compile_os")
             if r and r.get("type") == "result_set" and r.get("rows"):
-                row = r["rows"][0]
-                out["version_authoritative"] = row[0]
-                out["server_hostname"] = row[1]
-                out["version_comment"] = row[2]
-                out["current_user"] = row[3]
-                out["compile_os"] = row[4]
+                rows = r["rows"]
+                out["version_authoritative"] = _cell(rows, 0, 0)
+                out["server_hostname"] = _cell(rows, 0, 1)
+                out["version_comment"] = _cell(rows, 0, 2)
+                out["current_user"] = _cell(rows, 0, 3)
+                out["compile_os"] = _cell(rows, 0, 4)
             # Variable inventory for further fingerprinting
             r = conn.query("SHOW VARIABLES LIKE 'have_ssl'")
             if r and r.get("type") == "result_set" and r.get("rows"):
-                out["have_ssl"] = r["rows"][0][1]
+                out["have_ssl"] = _cell(r["rows"], 0, 1)
             # Grants
             r = conn.query("SHOW GRANTS")
             if r and r.get("type") == "result_set":
-                out["grants"] = [row[0] for row in r["rows"]]
+                out["grants"] = [row[0] for row in r["rows"] if row]
         else:
             out["auth_error"] = conn.last_error
-    conn.close()
     return out

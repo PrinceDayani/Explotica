@@ -28,11 +28,14 @@ Cipher format reference (for hashcat):
 from __future__ import annotations
 
 import logging
-import socket
-import struct
 from typing import Iterator, Optional
 
 log = logging.getLogger(__name__)
+
+# Kerberos INTEGER fields (Int32 / UInt32 / Microseconds) fit in 5 octets.
+# Anything much longer is malformed; turning a multi-KB integer into text
+# raises ValueError (int->str digit limit), so we refuse it at parse time.
+_MAX_INT_OCTETS = 8
 
 
 # ── ASN.1 / DER decoder ────────────────────────────────────────────────
@@ -180,6 +183,8 @@ def extract_asrep_encrypted_part(asrep_data: bytes
     inner_int = decode_asn1(etype_elem.value, 0)
     if not inner_int or inner_int.tag_number != 0x02:  # INTEGER
         return None
+    if len(inner_int.value) > _MAX_INT_OCTETS:
+        return None   # malformed etype
     etype = decode_integer_value(inner_int.value)
     # cipher is OCTET STRING inside [2]
     inner_oct = decode_asn1(cipher_elem.value, 0)
@@ -261,7 +266,8 @@ def parse_krb_error(data: bytes) -> Optional[dict]:
             if not inner:
                 continue
             if num == 6:  # error-code
-                if inner.tag_number == 0x02:
+                if (inner.tag_number == 0x02
+                        and len(inner.value) <= _MAX_INT_OCTETS):
                     out["error_code"] = decode_integer_value(inner.value)
             elif num == 7:  # crealm
                 if inner.tag_number == 27 or inner.tag_number == 0x1b:
@@ -380,7 +386,6 @@ def discover_trusts(domain: str, timeout: float = 4.0) -> list[dict]:
     """
     trusts: list[dict] = []
     try:
-        import socket as _s
         # Parent domain inference
         parts = domain.split(".")
         if len(parts) < 2:
@@ -389,18 +394,39 @@ def discover_trusts(domain: str, timeout: float = 4.0) -> list[dict]:
         for i in range(len(parts) - 1):
             parents.append(".".join(parts[i + 1:]))
         for parent in parents:
-            try:
-                _ = _s.gethostbyname("_kerberos._tcp." + parent)
+            if _resolves("_kerberos._tcp." + parent, timeout):
                 trusts.append({
                     "trust_target": parent,
                     "detection": "DNS resolves _kerberos._tcp record",
                     "type": "parent_or_trust",
                 })
-            except _s.gaierror:
-                continue
-    except Exception as e:
-        log.debug("trust discovery error: %s", e)
+    except Exception as e:  # noqa: BLE001
+        log.warning("trust discovery error: %s", e)
+        try:
+            from ..core.notices import add_notice
+            add_notice("kerberos", "trust discovery failed: " + str(e)
+                       + " — trust list may be incomplete", "warning",
+                       target=domain)
+        except Exception:  # noqa: BLE001
+            pass
     return trusts
+
+
+def _resolves(name: str, timeout: float) -> bool:
+    """gethostbyname with a wall-clock bound (the OS resolver has none we
+    control). A lookup still running at `timeout` counts as "no answer"."""
+    import concurrent.futures as _cf
+    import socket as _s
+    ex = _cf.ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(_s.gethostbyname, name)
+        try:
+            fut.result(timeout=max(timeout, 0.1))
+            return True
+        except (_s.gaierror, UnicodeError, _cf.TimeoutError):
+            return False
+    finally:
+        ex.shutdown(wait=False)
 
 
 # ── Cleanup: unified output for kerberoast-style probe ─────────────────

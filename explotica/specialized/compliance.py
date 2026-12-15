@@ -28,9 +28,17 @@ Rule format (pure Python — no YAML dependency):
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
 
 log = logging.getLogger(__name__)
+
+
+def _notice(message: str, level: str = "warning") -> None:
+    """Record an operator notice; reporting must never break evaluation."""
+    try:
+        from ..core.notices import add_notice
+        add_notice("compliance", message, level)
+    except Exception:  # noqa: BLE001
+        log.debug("could not record notice: %s", message)
 
 
 # ── Helper predicates over scan data ─────────────────────────────────────
@@ -315,26 +323,40 @@ ALL_FRAMEWORKS = {
 # ── Engine ───────────────────────────────────────────────────────────────
 def evaluate(scan: dict, framework: str = "cis") -> dict:
     """Walk rules from `framework` against scan; return per-rule outcomes."""
+    if not isinstance(framework, str):
+        return {"error": "Unknown framework: <" + type(framework).__name__ + ">"}
     rules = ALL_FRAMEWORKS.get(framework.lower())
     if not rules:
         return {"error": f"Unknown framework: {framework}"}
     results: list[dict] = []
     pass_count = fail_count = skip_count = 0
     for rule in rules:
+        evidence: object = []
         try:
             passed = bool(rule["check"](scan))
-            evidence = rule.get("evidence_fn", lambda s: [])(scan) if not passed else []
+        except Exception as e:  # noqa: BLE001 — malformed scan data
+            log.debug("rule %s crashed: %s", rule["id"], e)
+            _notice(f"rule {rule['id']} could not be evaluated "
+                    f"({type(e).__name__} on malformed scan data); reported "
+                    "as SKIP, so its compliance status is unknown", "error")
+            outcome = "SKIP"
+            skip_count += 1
+        else:
             outcome = "PASS" if passed else "FAIL"
             if passed:
                 pass_count += 1
             else:
                 fail_count += 1
-        except Exception as e:
-            log.debug("rule %s crashed: %s", rule["id"], e)
-            outcome = "SKIP"
-            evidence = []
-            passed = None
-            skip_count += 1
+                # Evidence is secondary: a crash collecting it must not turn
+                # the check's FAIL into a SKIP (that would hide a failure).
+                try:
+                    evidence = rule.get("evidence_fn", lambda s: [])(scan)
+                except Exception as e:  # noqa: BLE001
+                    log.debug("rule %s evidence crashed: %s", rule["id"], e)
+                    _notice(f"rule {rule['id']} FAILED but its evidence could "
+                            f"not be collected ({type(e).__name__} on "
+                            "malformed scan data)", "warning")
+                    evidence = []
         results.append({
             "id": rule["id"],
             "title": rule["title"],

@@ -70,7 +70,9 @@ def _parse_name(buf: bytes, offset: int) -> tuple[str, int]:
             offset += 1
             break
         if (length & 0xC0) == 0xC0:
-            # Pointer
+            # Pointer (2 bytes) — a truncated pointer ends the name
+            if offset + 1 >= len(buf):
+                break
             if not jumped:
                 jump_offset = offset + 2
             offset = ((length & 0x3F) << 8) | buf[offset + 1]

@@ -43,10 +43,32 @@ import os
 import socket
 import ssl
 import struct
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+
+class LdapError(Exception):
+    pass
+
+
+class BerError(LdapError, ValueError):
+    """Malformed / truncated BER from the server. An LdapError, so every
+    caller that already handles protocol failures handles this too."""
+
+
+# ── Robustness limits (hostile or broken directory servers) ─────────────
+# One LDAPMessage larger than this is not a directory entry we want: AD's own
+# MaxReceiveBuffer is 10 MiB and a fat nTSecurityDescriptor is ~100 KiB.
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+# Messages / bytes accepted while waiting for one SearchResultDone.
+MAX_SEARCH_MESSAGES = 200_000
+MAX_SEARCH_BYTES = 512 * 1024 * 1024
+# Paging: a server that never stops handing out cookies is looping.
+MAX_PAGES = 10_000
+_RECV_CHUNK = 64 * 1024
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -108,20 +130,37 @@ def enc_set(*items: bytes, tag: int = TAG_SET) -> bytes:
 
 
 def decode_len(data: bytes, pos: int) -> tuple[int, int]:
-    """Return (length, position-after-length)."""
+    """Return (length, position-after-length). Raises BerError if malformed."""
+    if pos >= len(data):
+        raise BerError("truncated BER: missing length")
     first = data[pos]
     pos += 1
     if first < 0x80:
         return first, pos
     n = first & 0x7F
+    if n == 0:
+        raise BerError("indefinite-length BER is not valid in LDAP")
+    if n > 4:
+        raise BerError(f"BER length field of {n} octets is implausible")
+    if pos + n > len(data):
+        raise BerError("truncated BER: short length field")
     length = int.from_bytes(data[pos:pos + n], "big")
     return length, pos + n
 
 
 def decode_tlv(data: bytes, pos: int = 0) -> tuple[int, bytes, int]:
-    """Decode one TLV. Return (tag, value_bytes, position-after-value)."""
+    """Decode one TLV. Return (tag, value_bytes, position-after-value).
+
+    Raises BerError (an LdapError) on truncated / inconsistent input instead
+    of IndexError or silently short values.
+    """
+    if pos >= len(data):
+        raise BerError("truncated BER: missing tag")
     tag = data[pos]
     length, vpos = decode_len(data, pos + 1)
+    if vpos + length > len(data):
+        raise BerError(f"BER value length {length} overruns buffer "
+                       f"({len(data) - vpos} bytes left)")
     return tag, data[vpos:vpos + length], vpos + length
 
 
@@ -329,7 +368,8 @@ def ntlm_negotiate() -> bytes:
 
 def parse_challenge(msg: bytes) -> dict:
     """Parse an NTLMSSP CHALLENGE (Type 2). Returns server challenge + target info."""
-    if not msg.startswith(NTLMSSP_SIG) or struct.unpack("<I", msg[8:12])[0] != 2:
+    if (len(msg) < 48 or not msg.startswith(NTLMSSP_SIG)
+            or struct.unpack("<I", msg[8:12])[0] != 2):
         raise LdapError("not an NTLMSSP CHALLENGE message")
     server_challenge = msg[24:32]
     ti_len, _, ti_off = struct.unpack("<HHI", msg[40:48])
@@ -472,11 +512,14 @@ def decode_filetime(value) -> Optional[datetime]:
         ticks = (struct.unpack("<Q", value)[0]
                  if isinstance(value, (bytes, bytearray)) and len(value) == 8
                  else int(value))
-    except (ValueError, struct.error):
+    except (ValueError, TypeError, OverflowError, struct.error):
         return None
     if ticks in (0, 0x7FFFFFFFFFFFFFFF):
         return None  # "never" sentinels
-    return _FILETIME_EPOCH + timedelta(microseconds=ticks / 10)
+    try:
+        return _FILETIME_EPOCH + timedelta(microseconds=ticks / 10)
+    except (OverflowError, ValueError):
+        return None  # outside datetime's range (year 1..9999): not a real time
 
 
 # userAccountControl flag bits (MS-ADTS 2.2.16).
@@ -504,7 +547,7 @@ def decode_uac(value) -> dict:
     """Decode userAccountControl -> {"raw": int, "flags": [names]}."""
     try:
         raw = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"raw": None, "flags": []}
     return {"raw": raw, "flags": [name for bit, name in UAC_FLAGS.items()
                                   if raw & bit]}
@@ -517,12 +560,8 @@ BINARY_ATTRS = {"objectsid", "objectguid", "ntsecuritydescriptor",
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# The client
+# The client  (LdapError / BerError are defined at the top of the module)
 # ══════════════════════════════════════════════════════════════════════════
-class LdapError(Exception):
-    pass
-
-
 # RFC 4511 search scopes.
 SCOPE_BASE = 0
 SCOPE_ONELEVEL = 1
@@ -566,10 +605,16 @@ class LdapClient:
     # ── connection ──────────────────────────────────────────────────────
     def connect(self) -> None:
         raw = socket.create_connection((self.host, self.port), self.timeout)
-        raw.settimeout(self.timeout)
-        if self.use_ssl:
-            ctx = ssl._create_unverified_context()  # AD certs are usually self/AD-CA signed
-            raw = ctx.wrap_socket(raw, server_hostname=self.host)
+        try:
+            raw.settimeout(self.timeout)
+            if self.use_ssl:
+                # Per-connection context (never the global default): AD certs
+                # are usually self/AD-CA signed.
+                ctx = ssl._create_unverified_context()
+                raw = ctx.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()          # don't leak the TCP socket on a TLS failure
+            raise
         self.sock = raw
 
     def close(self) -> None:
@@ -591,17 +636,32 @@ class LdapClient:
         self.sock.sendall(ber_tlv(TAG_SEQ, msg))
         return mid
 
+    def _message_deadline(self) -> float:
+        # One LDAPMessage must arrive within this wall-clock window even if
+        # the server drip-feeds bytes just inside the per-recv timeout.
+        return time.monotonic() + max(60.0, 4 * (self.timeout or 0))
+
     def _recv_message(self) -> tuple[int, int, bytes, bytes]:
-        """Read one LDAPMessage. Return (msgid, op_tag, op_value, controls)."""
-        hdr = self._recv_exact(2)
+        """Read one LDAPMessage. Return (msgid, op_tag, op_value, controls).
+
+        The server-declared length is validated against MAX_MESSAGE_BYTES
+        before anything is allocated.
+        """
+        deadline = self._message_deadline()
+        hdr = self._recv_exact(2, deadline)
         if hdr[0] != TAG_SEQ:
             raise LdapError(f"unexpected top tag {hdr[0]:#x}")
         if hdr[1] < 0x80:
             length = hdr[1]
         else:
             n = hdr[1] & 0x7F
-            length = int.from_bytes(self._recv_exact(n), "big")
-        body = self._recv_exact(length)
+            if n == 0 or n > 4:
+                raise BerError(f"invalid LDAPMessage length form {hdr[1]:#x}")
+            length = int.from_bytes(self._recv_exact(n, deadline), "big")
+        if length > MAX_MESSAGE_BYTES:
+            raise LdapError(f"server announced a {length}-byte LDAPMessage "
+                            f"(cap {MAX_MESSAGE_BYTES}); refusing")
+        body = self._recv_exact(length, deadline)
         # body = INTEGER msgid, protocolOp, [controls]
         tag, mid_v, pos = decode_tlv(body, 0)
         msgid = decode_int(mid_v)
@@ -609,14 +669,19 @@ class LdapClient:
         controls = body[pos:]
         return msgid, op_tag, op_value, controls
 
-    def _recv_exact(self, n: int) -> bytes:
-        buf = b""
+    def _recv_exact(self, n: int, deadline: Optional[float] = None) -> bytes:
+        if self.sock is None:
+            raise LdapError("not connected")
+        buf = bytearray()
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            if deadline is not None and time.monotonic() > deadline:
+                raise LdapError("timed out reading LDAP message "
+                                f"({len(buf)}/{n} bytes)")
+            chunk = self.sock.recv(min(n - len(buf), _RECV_CHUNK))
             if not chunk:
                 raise LdapError("connection closed by server")
             buf += chunk
-        return buf
+        return bytes(buf)
 
     # ── binds ───────────────────────────────────────────────────────────
     def bind_simple(self, dn: str, password: str) -> dict:
@@ -711,17 +776,39 @@ class LdapClient:
         """
         cookie = b""
         entries: list[dict] = []
+        seen_cookies: set[bytes] = set()
+        pages = 0
         while True:
             page, cookie = self._search_once(
                 base_dn, filter_str, attributes or [], scope,
                 0, 0, cookie=cookie, page_size=page_size)
             entries.extend(page)
+            pages += 1
             if max_entries and len(entries) >= max_entries:
                 log.info("paged_search hit max_entries cap (%d)", max_entries)
                 return entries[:max_entries]
             if not cookie:
                 break
+            # A server that repeats a cookie (or never stops paging) would
+            # loop forever; stop and say the result is partial.
+            if cookie in seen_cookies or pages >= MAX_PAGES:
+                why = ("server repeated a paging cookie"
+                       if cookie in seen_cookies
+                       else f"more than {MAX_PAGES} pages")
+                self._incomplete_notice(
+                    f"paged search of {base_dn!r} stopped: {why}; "
+                    f"{len(entries)} entries collected, results incomplete")
+                break
+            seen_cookies.add(cookie)
         return entries
+
+    def _incomplete_notice(self, message: str) -> None:
+        log.warning("ldap %s: %s", self.host, message)
+        try:
+            from ..core.notices import add_notice
+            add_notice("ldap", message, "warning", target=self.host)
+        except Exception:  # noqa: BLE001 — reporting must never break a search
+            pass
 
     def _search_once(self, base_dn, filter_str, attributes, scope,
                      size_limit, time_limit, *, cookie, page_size):
@@ -747,8 +834,17 @@ class LdapClient:
 
         entries: list[dict] = []
         next_cookie = b""
+        n_msgs = 0
+        n_bytes = 0
         while True:
             msgid, op_tag, op_value, ctrls = self._recv_message()
+            n_msgs += 1
+            n_bytes += len(op_value) + len(ctrls)
+            if n_msgs > MAX_SEARCH_MESSAGES or n_bytes > MAX_SEARCH_BYTES:
+                # Never got SearchResultDone: the stream is runaway or hostile.
+                raise LdapError(
+                    f"search response exceeded {MAX_SEARCH_MESSAGES} messages "
+                    f"/ {MAX_SEARCH_BYTES} bytes without SearchResultDone")
             if op_tag == 0x64:                       # SearchResultEntry [APP 4]
                 entries.append(self._parse_entry(op_value))
             elif op_tag == 0x65:                     # SearchResultDone [APP 5]
@@ -799,13 +895,26 @@ class LdapClient:
             t, oid_v, pos = decode_tlv(control, pos)
             if oid_v.decode("utf-8", "replace") != PAGED_CONTROL_OID:
                 continue
+            if pos >= len(control):
+                return b""                            # no controlValue
             # optional criticality boolean may precede the value
             t, v, pos = decode_tlv(control, pos)
             if t == TAG_BOOL:
+                if pos >= len(control):
+                    return b""
                 t, v, pos = decode_tlv(control, pos)
-            # v is the controlValue OCTET STRING -> SEQ { size, cookie }
+            # v is the controlValue OCTET STRING, whose content is the BER
+            # encoding of realSearchControlValue ::= SEQ { size, cookie }
+            # (RFC 2696). Unwrap that SEQUENCE; tolerate a bare {size,cookie}.
+            if not v:
+                return b""
+            t, inner, _ = decode_tlv(v, 0)
+            if t == TAG_SEQ:
+                v = inner
             cpos = 0
             t, _size, cpos = decode_tlv(v, cpos)
+            if cpos >= len(v):
+                return b""                            # size only, no cookie
             t, cookie, cpos = decode_tlv(v, cpos)
             return cookie
         return b""

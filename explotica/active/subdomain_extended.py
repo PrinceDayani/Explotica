@@ -17,9 +17,72 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 from typing import Iterator, Optional
 
+from ..core.notices import add_notice
+
 log = logging.getLogger(__name__)
+
+_SOURCE = "subdomain_enum"
+
+# gaierror codes meaning "the resolver failed", as opposed to "no such
+# name". Anything else (EAI_NONAME, EAI_NODATA, …) is a clean negative.
+_TRANSIENT_GAI = {getattr(socket, n) for n in ("EAI_AGAIN", "EAI_FAIL")
+                  if hasattr(socket, n)}
+
+# Lookup statuses returned by _resolve().
+FOUND, NOT_FOUND, FAILED, TIMED_OUT, INVALID = (
+    "found", "not_found", "failed", "timeout", "invalid")
+
+# Give up when the resolver is plainly dead, instead of burning
+# max_candidates × timeout and reporting "0 discovered".
+MAX_CONSECUTIVE_FAILURES = 25
+MAX_STUCK_LOOKUPS = 32
+
+_stuck_lock = threading.Lock()
+_stuck: list[threading.Thread] = []
+
+
+def _stuck_count() -> int:
+    with _stuck_lock:
+        _stuck[:] = [t for t in _stuck if t.is_alive()]
+        return len(_stuck)
+
+
+def _resolve(fqdn: str, timeout: float) -> tuple[str, Optional[str]]:
+    """Resolve `fqdn` with a real wall-clock timeout.
+
+    socket.gethostbyname() ignores socket timeouts entirely (it's a blocking
+    OS resolver call), and setting socket.setdefaulttimeout() to "bound" it
+    only mutated process-global state for every other thread. Run the
+    lookup on a daemon thread and stop waiting after `timeout`.
+
+    Returns (status, ip) — status is one of FOUND / NOT_FOUND / FAILED /
+    TIMED_OUT / INVALID.
+    """
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            box["ip"] = socket.gethostbyname(fqdn)
+            box["status"] = FOUND
+        except UnicodeError:
+            # Empty / over-long label: the IDNA codec refuses the name.
+            box["status"] = INVALID
+        except socket.gaierror as e:
+            box["status"] = FAILED if e.errno in _TRANSIENT_GAI else NOT_FOUND
+        except (OSError, ValueError):
+            box["status"] = FAILED
+
+    t = threading.Thread(target=work, name="explotica-resolve", daemon=True)
+    t.start()
+    t.join(max(0.01, float(timeout)))
+    if t.is_alive():
+        with _stuck_lock:
+            _stuck.append(t)
+        return TIMED_OUT, None
+    return box.get("status", FAILED), box.get("ip")
 
 
 # ── Expanded takeover fingerprint database ──────────────────────────────
@@ -470,14 +533,8 @@ def detect_wildcard_dns(domain: str, timeout: float = 3.0) -> bool:
         random.choices("0123456789abcdef", k=10)
     )
     probe = rand_label + "." + domain
-    try:
-        socket.setdefaulttimeout(timeout)
-        socket.gethostbyname(probe)
-        return True
-    except (socket.gaierror, socket.timeout):
-        return False
-    finally:
-        socket.setdefaulttimeout(None)
+    status, _ = _resolve(probe, timeout)
+    return status == FOUND
 
 
 def enumerate_subdomains(domain: str, *,
@@ -516,21 +573,53 @@ def enumerate_subdomains(domain: str, *,
     candidates = list(dict.fromkeys(candidates))[:max_candidates]
 
     discovered: list[dict] = []
-    socket.setdefaulttimeout(timeout)
-    try:
-        for sub in candidates:
-            fqdn = sub + "." + domain
-            try:
-                ip = socket.gethostbyname(fqdn)
-                discovered.append({"subdomain": fqdn, "ip": ip})
-            except (socket.gaierror, socket.timeout):
-                continue
-    finally:
-        socket.setdefaulttimeout(None)
-    return {
+    tested = failures = consecutive = invalid = 0
+    aborted = False
+    for sub in candidates:
+        if (consecutive >= MAX_CONSECUTIVE_FAILURES
+                or _stuck_count() >= MAX_STUCK_LOOKUPS):
+            aborted = True
+            break
+        fqdn = str(sub) + "." + domain
+        status, ip = _resolve(fqdn, timeout)
+        tested += 1
+        if status == FOUND:
+            discovered.append({"subdomain": fqdn, "ip": ip})
+            consecutive = 0
+        elif status == NOT_FOUND:
+            consecutive = 0
+        elif status == INVALID:
+            invalid += 1
+        else:  # FAILED / TIMED_OUT: we never learned the answer
+            failures += 1
+            consecutive += 1
+
+    result = {
         "discovered": discovered,
-        "total_tested": len(candidates),
+        "total_tested": tested,
         "wildcard_detected": False,
         "candidates_generated": len(candidates),
         "discovered_count": len(discovered),
     }
+    if failures:
+        result["lookup_failures"] = failures
+    if invalid:
+        result["invalid_candidates"] = invalid
+    if aborted:
+        result["aborted"] = True
+        log.warning("subdomain enum %s aborted after %d/%d lookups: "
+                    "resolver unresponsive", domain, tested, len(candidates))
+        add_notice(_SOURCE, "DNS resolver unresponsive — enumeration aborted "
+                   "after " + str(tested) + " of " + str(len(candidates))
+                   + " candidates; subdomain list incomplete", "error",
+                   target=domain)
+    elif failures:
+        add_notice(_SOURCE, str(failures) + " of " + str(tested)
+                   + " DNS lookups failed (timeout / resolver error) — "
+                   "subdomain list may be incomplete", "warning",
+                   target=domain)
+    if invalid:
+        add_notice(_SOURCE, "skipped " + str(invalid) + " candidate(s) that "
+                   "are not valid DNS names (empty or over-long label)",
+                   "info", target=domain)
+    return result

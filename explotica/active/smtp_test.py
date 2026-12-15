@@ -14,38 +14,71 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 from typing import Optional
+
+from ..core.notices import add_notice
 
 log = logging.getLogger(__name__)
 
+_SOURCE = "smtp_audit"
+
+# One SMTP reply (multi-line EHLO included) is a few hundred bytes; 16 KiB
+# is plenty, and stops a hostile server from streaming forever.
+MAX_REPLY_BYTES = 16384
+
+
+def _is_final_line(line: bytes) -> bool:
+    # Final line of a reply: 3 digits + space (continuation lines use '-').
+    # A bare "NNN" with nothing after it is also final (RFC 5321 §4.2).
+    line = line.rstrip(b"\r")
+    return (len(line) >= 3 and line[:3].isdigit()
+            and (len(line) == 3 or line[3:4] == b" "))
+
 
 def _read_response(sock: socket.socket, timeout: float = 3.0) -> str:
-    """Read a SMTP response (one or more lines ending in 'NNN ')."""
-    sock.settimeout(timeout)
+    """Read a SMTP response (one or more lines ending in 'NNN ').
+
+    Bounded three ways: MAX_REPLY_BYTES total, `timeout` per recv, and a
+    wall-clock deadline of 3 × `timeout` for the whole reply — a server
+    that drips one byte at a time can't hold the scan open, while a merely
+    slow multi-packet reply still completes.
+    """
+    deadline = time.monotonic() + max(0.05, 3 * float(timeout))
     buf = b""
-    while True:
+    while len(buf) <= MAX_REPLY_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
+            sock.settimeout(min(float(timeout), remaining))
             chunk = sock.recv(1024)
         except (socket.timeout, OSError):
             break
         if not chunk:
             break
         buf += chunk
-        # End of response: line starting with 3 digits + space (vs '-')
-        text = buf.decode("utf-8", errors="replace")
-        lines = text.split("\r\n")
-        for line in lines[:-1]:  # last empty
-            if len(line) >= 4 and line[0:3].isdigit() and line[3] == " ":
-                return text
-        if len(buf) > 16384:
+        # Complete lines only (the last element is the unterminated tail).
+        # Accept bare-LF line ends too, so such servers don't cost a full
+        # timeout per command.
+        if any(_is_final_line(line) for line in buf.split(b"\n")[:-1]):
             break
-    return buf.decode("utf-8", errors="replace")
+    return buf[:MAX_REPLY_BYTES].decode("utf-8", errors="replace")
 
 
 def _send_cmd(sock: socket.socket, cmd: str, timeout: float = 3.0) -> str:
     """Send an SMTP command line, return response."""
     sock.sendall((cmd + "\r\n").encode())
     return _read_response(sock, timeout=timeout)
+
+
+def _close_quietly(sock: Optional[socket.socket]) -> None:
+    if sock is None:
+        return
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
 def test_open_relay(host: str, port: int = 25, *,
@@ -56,35 +89,48 @@ def test_open_relay(host: str, port: int = 25, *,
 
     We DO NOT send DATA — we abort right after RCPT TO.
     """
+    where = host + ":" + str(port)
+    sock: Optional[socket.socket] = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        greeting = _read_response(sock, timeout=timeout)
-        if not greeting.startswith("220"):
-            sock.close()
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            sock.settimeout(timeout)
+            greeting = _read_response(sock, timeout=timeout)
+            if not greeting.startswith("220"):
+                _no_greeting_notice(where)
+                return None
+
+            # EHLO
+            ehlo_resp = _send_cmd(sock, "EHLO explotica.example.com")
+            if not ehlo_resp.startswith("250"):
+                # Fall back to HELO
+                _send_cmd(sock, "HELO explotica.example.com")
+
+            # MAIL FROM
+            mail_resp = _send_cmd(sock, f"MAIL FROM:<{from_addr}>")
+            mail_ok = mail_resp.startswith("250")
+
+            # RCPT TO (external)
+            rcpt_resp = _send_cmd(sock, f"RCPT TO:<{to_addr}>")
+            rcpt_ok = rcpt_resp.startswith("250")
+        except (socket.timeout, OSError, ValueError) as e:
+            # ValueError: UnicodeError from an un-encodable host name.
+            log.warning("SMTP relay test %s failed: %s", where, e)
+            add_notice(_SOURCE, "open-relay test failed ("
+                       + type(e).__name__ + ") — relay status unknown",
+                       "error", target=where)
             return None
 
-        # EHLO
-        ehlo_resp = _send_cmd(sock, "EHLO explotica.example.com")
-        if not ehlo_resp.startswith("250"):
-            # Fall back to HELO
-            _send_cmd(sock, "HELO explotica.example.com")
-
-        # MAIL FROM
-        mail_resp = _send_cmd(sock, f"MAIL FROM:<{from_addr}>")
-        mail_ok = mail_resp.startswith("250")
-
-        # RCPT TO (external)
-        rcpt_resp = _send_cmd(sock, f"RCPT TO:<{to_addr}>")
-        rcpt_ok = rcpt_resp.startswith("250")
-
-        # IMMEDIATELY abort — don't send DATA
-        _send_cmd(sock, "RSET")
-        _send_cmd(sock, "QUIT")
-        sock.close()
-    except (socket.timeout, OSError) as e:
-        log.debug("SMTP relay test %s:%d failed: %s", host, port, e)
-        return None
+        # IMMEDIATELY abort — don't send DATA. Best-effort: the verdict is
+        # already measured, and a server that drops us after RCPT must not
+        # turn a measured result into "nothing found".
+        try:
+            _send_cmd(sock, "RSET")
+            _send_cmd(sock, "QUIT")
+        except OSError as e:
+            log.debug("SMTP relay test %s: RSET/QUIT failed: %s", where, e)
+    finally:
+        _close_quietly(sock)
 
     result = {
         "greeting": greeting.strip()[:100],
@@ -128,45 +174,75 @@ def vrfy_expn_enum(host: str, port: int = 25,
         "service", "backup", "sales", "ftp", "mysql",
     ]
 
+    where = host + ":" + str(port)
+    sock: Optional[socket.socket] = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        greeting = _read_response(sock, timeout=timeout)
-        if not greeting.startswith("220"):
-            sock.close()
-            return {"error": "no_smtp_greeting"}
-        _send_cmd(sock, "EHLO explotica.example.com")
-    except (socket.timeout, OSError):
-        return {"error": "connection_failed"}
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            greeting = _read_response(sock, timeout=timeout)
+            if not greeting.startswith("220"):
+                _no_greeting_notice(where)
+                return {"error": "no_smtp_greeting"}
+            _send_cmd(sock, "EHLO explotica.example.com")
+        except (socket.timeout, OSError, ValueError) as e:
+            log.warning("SMTP VRFY/EXPN test %s failed: %s", where, e)
+            add_notice(_SOURCE, "VRFY/EXPN test failed ("
+                       + type(e).__name__ + ") — user-enumeration status "
+                       "unknown", "error", target=where)
+            return {"error": "connection_failed"}
 
-    # Check VRFY availability with a known-bad name
-    test_resp = _send_cmd(sock, "VRFY nonexistent-user-12345")
-    vrfy_enabled = not (test_resp.startswith("502") or test_resp.startswith("252"))
+        probes_done = False
+        lost: Optional[BaseException] = None
+        vrfy_enabled = expn_enabled = False
+        users_found: list[dict] = []
+        try:
+            # Check VRFY availability with a known-bad name
+            vrfy_probe = _send_cmd(sock, "VRFY nonexistent-user-12345")
+            vrfy_enabled = not (vrfy_probe.startswith("502")
+                                or vrfy_probe.startswith("252"))
 
-    test_resp = _send_cmd(sock, "EXPN nonexistent-list-12345")
-    expn_enabled = not test_resp.startswith("502")
+            expn_probe = _send_cmd(sock, "EXPN nonexistent-list-12345")
+            expn_enabled = not expn_probe.startswith("502")
+            probes_done = True
+            if not vrfy_probe or not expn_probe:
+                # The verdict below reads "no reply" as "not refused";
+                # make sure the operator knows it rests on silence.
+                add_notice(_SOURCE, "no reply to the VRFY/EXPN probe — the "
+                           "enabled/disabled verdict is unreliable",
+                           "warning", target=where)
 
-    users_found: list[dict] = []
-    if vrfy_enabled or expn_enabled:
-        for user in usernames:
-            if vrfy_enabled:
-                r = _send_cmd(sock, f"VRFY {user}")
-                code = r[:3] if len(r) >= 3 else "000"
-                if code.startswith("250"):
-                    users_found.append({"user": user, "via": "VRFY",
-                                         "response": r.strip()[:120]})
-            if expn_enabled:
-                r = _send_cmd(sock, f"EXPN {user}")
-                if r.startswith("250"):
-                    users_found.append({"user": user, "via": "EXPN",
-                                         "response": r.strip()[:120]})
+            if vrfy_enabled or expn_enabled:
+                for user in usernames:
+                    if vrfy_enabled:
+                        r = _send_cmd(sock, f"VRFY {user}")
+                        code = r[:3] if len(r) >= 3 else "000"
+                        if code.startswith("250"):
+                            users_found.append({"user": user, "via": "VRFY",
+                                                 "response": r.strip()[:120]})
+                    if expn_enabled:
+                        r = _send_cmd(sock, f"EXPN {user}")
+                        if r.startswith("250"):
+                            users_found.append({"user": user, "via": "EXPN",
+                                                 "response": r.strip()[:120]})
+        except OSError as e:
+            lost = e
+            log.warning("SMTP VRFY/EXPN test %s interrupted: %s", where, e)
 
-    try:
-        _send_cmd(sock, "QUIT")
-        sock.close()
-    except Exception:
-        pass
+        if lost is None:
+            try:
+                _send_cmd(sock, "QUIT")
+            except OSError:
+                pass
+    finally:
+        _close_quietly(sock)
 
-    return {
+    if lost is not None and not probes_done:
+        add_notice(_SOURCE, "VRFY/EXPN test failed (" + type(lost).__name__
+                   + ") — user-enumeration status unknown", "error",
+                   target=where)
+        return {"error": "connection_lost"}
+
+    result = {
         "vrfy_enabled": vrfy_enabled,
         "expn_enabled": expn_enabled,
         "users_found": users_found,
@@ -175,15 +251,47 @@ def vrfy_expn_enum(host: str, port: int = 25,
                  if (vrfy_enabled or expn_enabled)
                  else "VRFY/EXPN disabled (modern default)"),
     }
+    if lost is not None:
+        result["error"] = "connection_lost"
+        result["incomplete"] = True
+        add_notice(_SOURCE, "VRFY/EXPN enumeration interrupted ("
+                   + type(lost).__name__ + ") — user list incomplete",
+                   "warning", target=where)
+    return result
+
+
+def _no_greeting_notice(where: str) -> None:
+    add_notice(_SOURCE, "no SMTP 220 greeting (implicit-TLS port or "
+               "non-SMTP service?) — relay/VRFY tests not run", "warning",
+               target=where)
 
 
 def audit_smtp(host: str, port: int = 25, timeout: float = 6.0) -> dict:
-    """Run all SMTP audits on one host:port."""
+    """Run all SMTP audits on one host:port.
+
+    Each audit is isolated: an unexpected error in one host's audit is
+    reported as a notice instead of aborting the SMTP phase for every
+    remaining host.
+    """
     findings: dict = {}
-    relay = test_open_relay(host, port, timeout=timeout)
+    where = host + ":" + str(port)
+    try:
+        relay = test_open_relay(host, port, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        log.warning("SMTP relay test %s crashed: %s", where, e)
+        add_notice(_SOURCE, "open-relay test crashed (" + type(e).__name__
+                   + ") — relay status unknown", "error", target=where)
+        relay = None
     if relay:
         findings["relay_test"] = relay
-    vrfy = vrfy_expn_enum(host, port, timeout=timeout)
+    try:
+        vrfy = vrfy_expn_enum(host, port, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        log.warning("SMTP VRFY/EXPN test %s crashed: %s", where, e)
+        add_notice(_SOURCE, "VRFY/EXPN test crashed (" + type(e).__name__
+                   + ") — user-enumeration status unknown", "error",
+                   target=where)
+        vrfy = None
     if vrfy:
         findings["vrfy_expn"] = vrfy
     return findings

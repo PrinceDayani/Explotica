@@ -19,9 +19,26 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+_NOTICE_SOURCE = "winrm_creds"
+# pywinrm's output loop retries OperationTimeout forever and has no byte cap,
+# so each query runs in a daemon worker with an overall budget. Win32_Product
+# enumeration is legitimately slow (minutes on MSI-heavy hosts) — hence 300 s.
+_PS_QUERY_BUDGET = 300.0
+_MAX_PS_OUTPUT = 8 * 1024 * 1024
+
+
+def _notice(message: str, level: str = "warning",
+            target: Optional[str] = None) -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice(_NOTICE_SOURCE, message, level, target=target)
+    except Exception:  # noqa: BLE001 — reporting must never break a probe
+        pass
 
 
 def winrm_available() -> bool:
@@ -48,28 +65,74 @@ def _winrm_session(host: str, *,
         endpoint = f"{scheme}://{host}:{port}/wsman"
     else:
         endpoint = f"{scheme}://{host}:{port}/wsman"
+    # pywinrm requires read_timeout > operation_timeout > 0; small/odd
+    # `timeout` values used to produce 0 or negative operation timeouts.
+    op_timeout = max(1, int(timeout) - 2)
+    read_timeout = max(op_timeout + 1, int(timeout))
     session = winrm.Session(
         endpoint,
         auth=(username, password),
         transport=transport,
+        # Per-session (requests verify=False) — never a global SSL default.
         server_cert_validation="ignore",
-        read_timeout_sec=int(timeout),
-        operation_timeout_sec=int(timeout - 2),
+        read_timeout_sec=read_timeout,
+        operation_timeout_sec=op_timeout,
     )
     return session
 
 
-def _run_ps(session, script: str) -> Optional[str]:
-    """Run a PowerShell script through the session. Returns stdout or None."""
+def _run_ps_bounded(session, script: str, budget: float):
+    """session.run_ps() with an overall time budget.
+
+    Returns the pywinrm Response. Raises TimeoutError when the budget is
+    exceeded (the daemon worker is abandoned) or re-raises the worker's error.
+    """
+    box: dict = {}
+
+    def _worker() -> None:
+        try:
+            box["r"] = session.run_ps(script)
+        except BaseException as e:  # noqa: BLE001 — handed to the caller
+            box["e"] = e
+
+    t = threading.Thread(target=_worker, name="winrm-ps", daemon=True)
+    t.start()
+    t.join(budget)
+    if t.is_alive():
+        raise TimeoutError(f"no complete reply within {budget:.0f}s")
+    if "e" in box:
+        raise box["e"]
+    return box.get("r")
+
+
+def _decode_capped(data, cap: int) -> str:
+    data = (data or b"")[:cap]
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data).decode("utf-8", errors="replace")
+    return str(data)
+
+
+def _run_ps(session, script: str, *, budget: Optional[float] = None,
+            errors: Optional[list] = None) -> Optional[str]:
+    """Run a PowerShell script through the session. Returns stdout or None.
+
+    `errors`, when given, collects a short reason for every failure so the
+    caller can tell "query failed" apart from "query returned nothing".
+    """
     try:
-        r = session.run_ps(script)
+        r = _run_ps_bounded(session, script,
+                            _PS_QUERY_BUDGET if budget is None else budget)
         if r.status_code == 0:
-            return r.std_out.decode("utf-8", errors="replace")
-        log.debug("PS failed (%d): %s", r.status_code,
-                  r.std_err.decode("utf-8", errors="replace")[:300])
+            return _decode_capped(r.std_out, _MAX_PS_OUTPUT)
+        log.debug("PS failed (%s): %s", r.status_code,
+                  _decode_capped(r.std_err, 300))
+        if errors is not None:
+            errors.append("exit status " + str(r.status_code))
         return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.debug("PS exec crashed: %s", e)
+        if errors is not None:
+            errors.append(type(e).__name__ + ": " + str(e)[:120])
         return None
 
 
@@ -210,8 +273,11 @@ def lookup_cves_for_windows_products(products: list[dict],
                     "cve_count": len(cves),
                     "cves": [c.to_dict() for c in cves[:10]],
                 })
-        except Exception as e:
-            log.debug("NVD lookup failed for %s: %s", name, e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("NVD lookup failed for %s: %s", name, e)
+            _notice("CVE lookup crashed for a WinRM-inventoried product ("
+                    + type(e).__name__ + ") — CVE list incomplete",
+                    "warning")
     return out
 
 
@@ -244,21 +310,43 @@ def winrm_credentialed_scan(host: str, *,
     """Full credentialed scan of a Windows host over WinRM."""
     if not winrm_available():
         log.warning("pywinrm not installed. Install: pip install pywinrm")
+        _notice("pywinrm is not installed — WinRM credentialed scan did not "
+                "run (pip install pywinrm)", "error", target=host)
         return None
 
     try:
         sess = _winrm_session(host, port=port, username=username,
                                password=password, use_ssl=use_ssl,
                                transport=transport, timeout=timeout)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("WinRM connect %s failed: %s", host, e)
+        _notice("WinRM session setup failed (" + type(e).__name__ + ": "
+                + str(e)[:120] + ") — host not inventoried", "error",
+                target=host)
         return None
 
     inv: dict = {"host": host, "transport": transport, "queries": {}}
+    query_errors: dict[str, str] = {}
     for name, script in PS_INVENTORY_QUERIES.items():
-        out = _run_ps(sess, script)
+        errs: list = []
+        out = _run_ps(sess, script, errors=errs)
         if out:
             inv["queries"][name] = _parse_csv(out)
+        elif errs:
+            query_errors[name] = errs[0]
+    if query_errors:
+        inv["query_errors"] = query_errors
+    if len(query_errors) == len(PS_INVENTORY_QUERIES):
+        # Session() does not authenticate — a bad password / unreachable
+        # WinRM only shows up here, as every query failing.
+        first = next(iter(query_errors.values()))
+        _notice("WinRM credentialed scan failed: every inventory query "
+                "failed (" + first + ") — host not inventoried", "error",
+                target=host)
+    elif "installed_products" in query_errors:
+        _notice("WinRM installed-product query failed ("
+                + query_errors["installed_products"] + ") — CVE matching "
+                "for this host is incomplete", "warning", target=host)
 
     products = inv["queries"].get("installed_products", [])
     hotfixes = inv["queries"].get("hotfixes", [])
@@ -308,12 +396,16 @@ def winrm_scan_hosts(hosts: list, creds: dict,
             transport=creds.get("transport", "ntlm"),
         ))
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for f in as_completed([pool.submit(scan, h) for h in hosts]):
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(scan, h): getattr(h, "ip", None) for h in hosts}
+        for f in as_completed(futs):
             try:
                 ip, data = f.result()
                 if data:
                     out[ip] = data
-            except Exception as e:
-                log.debug("winrm worker error: %s", e)
+            except Exception as e:  # noqa: BLE001
+                log.warning("winrm worker error: %s", e)
+                _notice("WinRM credentialed scan crashed ("
+                        + type(e).__name__ + ": " + str(e)[:120] + ")",
+                        "error", target=futs[f])
     return out

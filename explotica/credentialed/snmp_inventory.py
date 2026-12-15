@@ -28,10 +28,25 @@ import shutil
 import subprocess
 from typing import Optional
 
-from ..core.constants import TIMEOUT
-from ..core.models import Port
 
 log = logging.getLogger(__name__)
+
+_NOTICE_SOURCE = "snmp_inventory"
+# Same ceiling the native walker uses (max_oids) — bounds the binary path too.
+_MAX_WALK_LINES = 4096
+# HOST-RESOURCES-MIB hrSWInstalledName is SnmpAdminString (SIZE 0..64); the
+# name/version split regex is quadratic on long hostile values, so anything
+# far beyond the MIB limit is kept verbatim instead of being split.
+_MAX_SW_NAME = 256
+
+
+def _notice(message: str, level: str = "warning",
+            target: Optional[str] = None) -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice(_NOTICE_SOURCE, message, level, target=target)
+    except Exception:  # noqa: BLE001 — reporting must never break a probe
+        pass
 
 
 # ── snmpwalk binary path ─────────────────────────────────────────────────
@@ -78,16 +93,28 @@ def _walk(host: str, oid: str, *,
                     lines.append("." + o + " = " + str(val))
             if lines:
                 return lines
-        except Exception as e:
-            log.debug("native SNMP walk failed: %s — trying binary", e)
+        except Exception as e:  # noqa: BLE001
+            # bulk_walk returns empty on no-answer; an exception is a crash.
+            log.warning("native SNMP walk of %s %s crashed: %s — trying "
+                        "binary", host, oid, e)
+            _notice("native SNMP walk crashed (" + type(e).__name__
+                    + ") — falling back to the snmpwalk binary if present",
+                    "warning", target=host)
 
+    if version == "3" and not v3_user:
+        log.warning("SNMPv3 inventory requested without v3_user")
+        _notice("SNMPv3 inventory requested without a v3 user name — "
+                "nothing walked", "error", target=host)
+        return []
     if not snmpwalk_available():
         log.debug("snmpwalk binary not available")
+        if version == "3":
+            # v3 (USM) has no native implementation: the check cannot run.
+            _notice("SNMPv3 inventory needs the net-snmp 'snmpwalk' binary, "
+                    "which was not found — SNMPv3 hosts were not inventoried",
+                    "error", target=host)
         return []
     if version == "3":
-        if not v3_user:
-            log.debug("SNMPv3 requires v3_user")
-            return []
         args = ["snmpwalk", "-v", "3",
                 "-u", v3_user,
                 "-l", v3_level,
@@ -109,14 +136,24 @@ def _walk(host: str, oid: str, *,
                 host, oid]
     try:
         result = subprocess.run(args, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace",
                                   timeout=timeout * 2 + 4)
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except subprocess.TimeoutExpired:
+        log.warning("snmpwalk %s %s timed out", host, oid)
+        _notice("snmpwalk timed out — SNMP inventory for this host is "
+                "incomplete", "warning", target=host)
+        return []
+    except OSError as e:          # FileNotFoundError, PermissionError, …
+        log.warning("snmpwalk could not be executed: %s", e)
+        _notice("snmpwalk could not be executed (" + type(e).__name__
+                + ") — SNMP inventory skipped", "error", target=host)
         return []
     if result.returncode != 0:
         log.debug("snmpwalk %s %s failed: %s", host, oid,
                   result.stderr[:200] if result.stderr else "rc=" + str(result.returncode))
         return []
-    return [ln for ln in result.stdout.splitlines() if ln.strip()]
+    lines = [ln for ln in (result.stdout or "").splitlines() if ln.strip()]
+    return lines[:_MAX_WALK_LINES]
 
 
 def _parse_value(line: str) -> tuple[str, str, str]:
@@ -173,8 +210,10 @@ def get_installed_software(host: str, **auth) -> list[dict]:
         oid, vtype, val = _parse_value(line)
         if not val:
             continue
-        # Try to split "name-1.2.3" into name+version
-        m = re.match(r"^(.+?)-(\d[\d.]*[a-z\d]*)$", val)
+        # Try to split "name-1.2.3" into name+version (length-guarded: the
+        # regex backtracks quadratically on long agent-supplied strings)
+        m = (re.match(r"^(.+?)-(\d[\d.]*[a-z\d]*)$", val)
+             if len(val) <= _MAX_SW_NAME else None)
         if m:
             name, version = m.group(1), m.group(2)
         else:
@@ -294,8 +333,11 @@ def snmp_credentialed_inventory(host: str, port: int = 161, *,
                     "cve_count": len(cves),
                     "cves": [c.to_dict() for c in cves[:10]],
                 })
-        except Exception as e:
-            log.debug("NVD lookup failed for %s: %s", sw["name"], e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("NVD lookup failed for %s: %s", sw["name"], e)
+            _notice("CVE lookup crashed for an SNMP-inventoried package ("
+                    + type(e).__name__ + ") — CVE list incomplete",
+                    "warning", target=host)
 
     return {
         "host": host,
@@ -333,12 +375,21 @@ def snmp_inventory_hosts(hosts: list, creds: dict,
         )
         return (h.ip, result)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for f in as_completed([pool.submit(scan, h) for h in hosts]):
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(scan, h): getattr(h, "ip", None) for h in hosts}
+        for f in as_completed(futs):
             try:
                 ip, data = f.result()
                 if data:
                     out[ip] = data
-            except Exception as e:
-                log.debug("SNMP inventory worker error: %s", e)
+            except Exception as e:  # noqa: BLE001
+                log.warning("SNMP inventory worker error: %s", e)
+                _notice("SNMP inventory crashed (" + type(e).__name__ + ": "
+                        + str(e)[:120] + ")", "error", target=futs[f])
+    if hosts and not out:
+        # Requested, but not a single host answered: almost always a wrong
+        # community / v3 credential or 161/udp filtered — not "clean".
+        _notice("SNMP inventory: no host answered (wrong community/v3 "
+                "credentials, or 161/udp filtered) — no inventory collected",
+                "warning")
     return out
