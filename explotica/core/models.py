@@ -156,6 +156,9 @@ class ScanResult:
     # prioritization, AD enum, AS-REP roast, default creds, takeover,
     # cloud assets, ICS, web security analysis, etc.)
     extra_findings: Optional[dict] = None
+    # Operator-facing notices (core/notices.py): skipped modules, failed
+    # lookups, scope violations — anything that makes the result incomplete.
+    notices: list[dict] = field(default_factory=list)
 
     @staticmethod
     def now_iso() -> str:
@@ -173,6 +176,7 @@ class ScanResult:
             "osint_info": self.osint_info,
             "netfabric_info": self.netfabric_info,
             "extra_findings": self.extra_findings,
+            "notices": self.notices,
         }
 
     @classmethod
@@ -245,8 +249,8 @@ class ScanResult:
         ]
         return cls(
             target=data["target"],
-            started_at=data["started_at"],
-            finished_at=data["finished_at"],
+            started_at=data.get("started_at", ""),
+            finished_at=data.get("finished_at") or data.get("started_at", ""),
             duration_s=data.get("duration_s", 0.0),
             hosts=hosts,
             scanner_version=data.get("scanner_version", "unknown"),
@@ -254,4 +258,5 @@ class ScanResult:
             osint_info=data.get("osint_info"),
             netfabric_info=data.get("netfabric_info"),
             extra_findings=data.get("extra_findings"),
+            notices=list(data.get("notices") or []),
         )

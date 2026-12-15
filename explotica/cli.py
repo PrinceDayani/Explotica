@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 
 from rich.console import Console
-from rich.live import Live
 from rich.markup import escape as _esc
 from rich.progress import (BarColumn, Progress, SpinnerColumn, TextColumn,
                             TimeElapsedColumn)
@@ -18,7 +17,9 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__
+from .core.hostkey import host_sort_key
 from .core.models import ScanResult
+from .core.stdio import ensure_utf8_stdio
 from .discovery.ports import TOP_100_PORTS
 from .scanner import run_scan
 
@@ -157,7 +158,7 @@ def render_result(result: ScanResult, show_vulns: bool = False) -> Table:
     if show_vulns:
         table.add_column("Vulns (top CVEs)", overflow="fold")
 
-    for host in sorted(result.hosts, key=lambda h: tuple(int(o) for o in h.ip.split("."))):
+    for host in sorted(result.hosts, key=host_sort_key):
         ports_cell = Text()
         vulns_cell = Text()
         # Phase 56: rendered table shows only open ports by default to avoid
@@ -407,6 +408,9 @@ def render_result(result: ScanResult, show_vulns: bool = False) -> Table:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Must run before anything prints: a piped/redirected stdout on Windows is
+    # cp1252 and crashes on spinner/box glyphs (see core/stdio.py).
+    ensure_utf8_stdio()
     p = argparse.ArgumentParser(
         prog="explotica",
         description="Network discovery & reconnaissance — for authorized use only.",
@@ -954,10 +958,15 @@ def main(argv: list[str] | None = None) -> int:
         console=console,
         transient=False,
     )
+    _reanalysing = bool(args.from_json) and (
+        args.vuln_scan or args.deep or args.use_nmap or args.use_searchsploit
+        or args.rich_intel or args.epss_kev)
     progress_task = progress_obj.add_task(
-        "scanning", total=None, detail=""
+        "re-analysing" if args.from_json else "scanning", total=None, detail=""
     )
-    progress_obj.start()
+    # --from-json with nothing to re-run is a pure file load — no spinner.
+    if not args.from_json or _reanalysing:
+        progress_obj.start()
 
     # Defensive cleanup: ensure the spinner stops even if everything below crashes
     import atexit
@@ -1245,14 +1254,120 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
+    # Persist results FIRST. Everything below renders attacker-influenced
+    # data to a terminal; a failure there must never cost a finished scan.
+    json_written: Optional[Path] = None
+    if args.json:
+        try:
+            json_written = _write_json(result, args.json)
+        except OSError as e:
+            console.print(f"[red]Could not write JSON to {_esc(str(args.json))}:[/red] "
+                          f"{_esc(str(e))}")
+            return 1
+
+    try:
+        _render_summary(args, result)
+        render_ok = True
+    except Exception as e:  # noqa: BLE001 — display must not lose data
+        render_ok = False
+        log.exception("rendering results failed")
+        console.print(f"[red]Displaying results failed:[/red] {_esc(str(e))}")
+        if json_written:
+            console.print(f"[yellow]Results are intact in {_esc(str(json_written))}[/yellow]")
+
+    if json_written:
+        console.print(f"[green]✓[/green] JSON written to [cyan]{_esc(str(json_written))}[/cyan]")
+
+    if args.report_html:
+        from .output.report import write_report
+        out = write_report(result, args.report_html)
+        console.print(f"[green]✓[/green] HTML report at [cyan]{_esc(str(out))}[/cyan]")
+
+    # ── Optional dashboard launch ───────────────────────────────────────
+    if args.dashboard is not None:
+        from .output.dashboard import serve, fastapi_available
+        if not fastapi_available():
+            console.print(
+                "[yellow]--dashboard requested but fastapi/uvicorn not "
+                "installed. Run: pip install fastapi uvicorn[/yellow]"
+            )
+            return 1
+        dash_json = args.dashboard or (str(json_written) if json_written else None)
+        if not dash_json:
+            console.print(
+                "[yellow]--dashboard needs a scan JSON: pass a path, or add "
+                "--json PATH so the scan is saved first.[/yellow]"
+            )
+            return 2
+        if not Path(dash_json).exists():
+            console.print(f"[red]Dashboard JSON not found: {_esc(dash_json)}[/red]")
+            return 1
+        try:
+            serve(dash_json, host="127.0.0.1", port=args.dashboard_port)
+        except KeyboardInterrupt:
+            console.print("\n[dim]Dashboard stopped.[/dim]")
+
+    return _exit_code(result, render_ok)
+
+
+def _write_json(result: ScanResult, path: str) -> Path:
+    """Atomically write the scan JSON (temp file + replace)."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
+    tmp.replace(out)
+    return out
+
+
+def _exit_code(result: ScanResult, render_ok: bool) -> int:
+    """0 = clean, 1 = incomplete (a requested check failed / display failed),
+    130 = interrupted. 'No live hosts' is a valid answer, not an error."""
+    if any(n.get("source") == "shutdown" for n in result.notices):
+        return 130
+    if not render_ok:
+        return 1
+    if any(n.get("level") == "error" for n in result.notices):
+        return 1
+    return 0
+
+
+def _has_vuln_data(result: ScanResult) -> bool:
+    return any(p.cves or p.exploits for h in result.hosts for p in h.ports)
+
+
+def _render_notices(result: ScanResult) -> None:
+    if not result.notices:
+        return
+    style = {"error": "bold red", "warning": "yellow", "info": "dim"}
+    console.print()
+    console.print("[bold]Notices[/bold] [dim](what this result does NOT cover)[/dim]")
+    for n in result.notices:
+        lvl = n.get("level", "warning")
+        count = f" ×{n['count']}" if n.get("count", 1) > 1 else ""
+        console.print(
+            f"  [{style.get(lvl, 'yellow')}]{lvl.upper():7}[/] "
+            f"[bold]{_esc(str(n.get('source', '?')))}[/bold]: "
+            f"{_esc(str(n.get('message', '')))}{count}"
+        )
+
+
+def _render_summary(args, result: ScanResult) -> None:
+    """Render the result table + every summary section. Pure display."""
     show_vulns = (args.vuln_scan or args.use_nmap or args.deep
                   or args.auto_fallback or args.use_searchsploit
                   or args.rich_intel or args.epss_kev
                   or args.unmask or args.udp_probe
                   or args.web_crawl or args.shodan or args.ssh_enum
                   or args.dns_enum or args.service_intel
-                  or args.http_audit or args.osint or args.netfabric)
+                  or args.http_audit or args.osint or args.netfabric
+                  # --from-json: show what the file contains, not what
+                  # this invocation happened to re-run.
+                  or _has_vuln_data(result))
     console.print(render_result(result, show_vulns=show_vulns))
+    if not result.hosts:
+        console.print("[yellow]No live hosts found.[/yellow] [dim]Hosts that drop "
+                      "ICMP look down — retry with -Pn to scan them anyway.[/dim]")
 
     if show_vulns:
         # CVE severity summary + coverage report
@@ -1261,7 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
         fingerprinted = 0
         ports_with_cve = 0
         for h in result.hosts:
-            for p in h.ports:
+            for p in h.open_ports():
                 total_open += 1
                 if p.product_name:
                     fingerprinted += 1
@@ -1280,6 +1395,13 @@ def main(argv: list[str] | None = None) -> int:
             + (f", {unfp} unfingerprinted" if unfp else "")
         )
 
+        if not sev_counts and total_open and args.vuln_scan:
+            console.print(
+                "[dim]No CVEs matched. Try [bold]--deep[/bold] for active "
+                "version probes, or [bold]--use-nmap[/bold] for nmap NSE "
+                "vuln scripts. Also check `-v` output for banner patterns "
+                "we couldn't parse.[/dim]"
+            )
         if sev_counts:
             parts = []
             for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
@@ -1350,13 +1472,6 @@ def main(argv: list[str] | None = None) -> int:
         if nf.get("traceroute"):
             console.print(f"[bold]Traceroute:[/bold] {len(nf['traceroute'])} "
                           "host(s) hop-traced")
-        else:
-            console.print(
-                "[dim]No CVEs matched. Try [bold]--deep[/bold] for active "
-                "version probes, or [bold]--use-nmap[/bold] for nmap NSE "
-                "vuln scripts. Also check `-v` output for banner patterns "
-                "we couldn't parse.[/dim]"
-            )
 
     # Extra findings summary
     ef = result.extra_findings or {}
@@ -1504,43 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"(score {tp[0]['score']:.0f}/100, {tp[0]['bucket']})"
                 )
 
-    if args.json:
-        out = Path(args.json)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
-        console.print(f"[green]✓[/green] JSON written to [cyan]{out}[/cyan]")
-
-    if args.report_html:
-        from .output.report import write_report
-        out = write_report(result, args.report_html)
-        console.print(f"[green]✓[/green] HTML report at [cyan]{out}[/cyan]")
-
-    # ── Optional dashboard launch ───────────────────────────────────────
-    if args.dashboard is not None:
-        from .output.dashboard import serve, fastapi_available
-        if not fastapi_available():
-            console.print(
-                "[yellow]--dashboard requested but fastapi/uvicorn not "
-                "installed. Run: pip install fastapi uvicorn[/yellow]"
-            )
-            return 0
-        # Use the path the user gave us OR the JSON we just wrote
-        dash_json = args.dashboard if args.dashboard else args.json
-        if not dash_json:
-            console.print(
-                "[yellow]--dashboard needs a path: either pass one to "
-                "--dashboard or use --json to write one first.[/yellow]"
-            )
-            return 0
-        if not Path(dash_json).exists():
-            console.print(f"[red]Dashboard JSON not found: {dash_json}[/red]")
-            return 1
-        try:
-            serve(dash_json, host="127.0.0.1", port=args.dashboard_port)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Dashboard stopped.[/dim]")
-
-    return 0
+    _render_notices(result)
 
 
 if __name__ == "__main__":
