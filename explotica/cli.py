@@ -321,7 +321,7 @@ def active_checks_for_argv(argv: list[str]) -> list[str]:
     parser = build_parser()
     err = io.StringIO()
     try:
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             args = parser.parse_args(list(argv))
     except SystemExit:
         raise ValueError(err.getvalue().strip().splitlines()[-1]
@@ -661,7 +661,7 @@ def resolve_secret_args(args) -> Optional[str]:
     return None
 
 
-def _check_prerequisites(args) -> Optional[str]:
+def check_prerequisites(args) -> Optional[str]:
     """Flag combinations that would silently do nothing → a clear error."""
     if (args.bloodhound or args.adcs_audit or args.ticket_risk) and not args.ad_enum:
         return ("--bloodhound / --adcs-audit / --ticket-risk need --ad-enum DOMAIN "
@@ -679,6 +679,9 @@ def _check_prerequisites(args) -> Optional[str]:
     if args.resume and args.from_json:
         return "--resume and --from-json can't be combined."
     return None
+
+
+_check_prerequisites = check_prerequisites   # backward-compatible alias
 
 
 _MODULE_DESTS = (
@@ -1341,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         console.print("[red]Need one of: positional `target`, `--from-json PATH`, "
                       "or `--auto`.[/red]")
         return 2
-    problem = resolve_secret_args(args) or _check_prerequisites(args)
+    problem = resolve_secret_args(args) or check_prerequisites(args)
     if problem:
         console.print(f"[red]{_esc(problem)}[/red]")
         return 2

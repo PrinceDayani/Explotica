@@ -1,0 +1,4 @@
+# Vendored third-party assets: keep byte-identical to the upstream release
+# (no CRLF conversion on Windows checkouts).
+explotica/output/static/*.min.js -text
+explotica/output/static/*.LICENSE.txt -text

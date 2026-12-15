@@ -3,6 +3,75 @@
 All notable changes to Explotica are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — Phase 76: Gap audit — functional, logic, UI/UX fixes
+
+A full audit (~120 findings across CLI, orchestrator, TUI, shell, wizard,
+web dashboard, reports, daemon, discovery, fingerprinting, CVE matching and
+safety guardrails) and the fixes for it.
+
+### Fixed — data loss and crashes
+- Windows: every scan launched by the web dashboard, TUI or daemon crashed on
+  a cp1252 pipe *after* scanning and lost its JSON. UTF-8 stdio at every entry
+  point, UTF-8 child environment, and `--json` is written **before** rendering.
+- IPv6 / hostname targets crashed every renderer (`int(o) for o in
+  ip.split(".")`); one `ip_sort_key` everywhere.
+- Ctrl+C now stops a scan: queued hosts are cancelled, every phase checks the
+  shutdown token, a partial result with a `shutdown` notice is saved, exit 130,
+  `--resume` continues from the checkpoint. A second Ctrl+C really exits.
+
+### Fixed — wrong results
+- TTL OS guess (every host was "network device"), Windows closed ports
+  reported as filtered, silently dropped ports under socket exhaustion,
+  MariaDB reported as MySQL 5.5.5, OpenSSH CPE, NVD failures looking like "no
+  CVEs", BlueKeep version range, IPMI anonymous-login bits, SNMP request
+  lengths, nmap vuln-script parsing, weak-evidence CRITICAL verdicts, EPSS-less
+  CVSS 9.8 ranked LOW, `--idor-test` reading keys the crawler never wrote.
+- NVD matching now runs after nmap / auto-fallback / database fingerprinting.
+
+### Changed — safety
+- Every CLI option is classified PASSIVE / ACTIVE / INTRUSIVE / config; a test
+  fails until a new option is classified. `--safe-mode` is an allowlist that
+  blocks every intrusive check (it covered 5 before) and can't be undone by a
+  preset; it's available in the TUI, shell and dashboard.
+- Scope fails closed (bad targets are errors, IPv6/URL/space-separated
+  targets parse) and is enforced on every host and the network spider.
+- The authorization gate covers `--auto` and `--from-json`, and front-ends
+  confirm authorization themselves before passing `--yes` to child scans.
+- Web dashboard: Host-header allowlist (DNS rebinding), per-server token +
+  Origin check on actions, target-size cap, explicit authorization for
+  intrusive profiles, cancel, bundled Cytoscape (no CDN).
+- Secrets: any credential option accepts `env:NAME`; front-ends pass secrets
+  through the environment instead of the process list. The credential vault is
+  DPAPI-encrypted at rest on Windows.
+- Plugins load only from site-packages; listing never imports plugin code.
+
+### Changed — behaviour
+- `ScanResult.notices` + a *Notices* section everywhere: failed lookups,
+  skipped modules and scope blocks are visible; exit code 1 when incomplete.
+- `--auto` and `--from-json` honour every flag (35 were dropped); the README's
+  `--from-json scan.json --prioritize` works.
+- Speed presets never override explicit values; `--all-the-things` is a
+  superset of `--full-coverage`; `--full-coverage` defaults to `-p top1000`
+  (which now includes 3306/3389/5432/8080/…).
+- Retired the malformed Heartbleed / MS17-010 hand-built probes in favour of
+  `--use-nmap` (ssl-heartbleed / smb-vuln-ms17-010) and `--rich-intel` SMBv1.
+- Daemon: open-port/CVE-per-host diffs, resolved CVEs, partial scans rejected,
+  persisted alert retry, failure alerts, `--interval 6h`, `explotica-daemon`.
+
+### Changed — TUI
+- Opens with no scan (Setup / History); every hotkey works (18 were dead);
+  no crash on scan start, palette, IPv6 hosts, markup in banners or corrupt
+  history; scans can be stopped (`x`) and quitting with scans running asks
+  first; results from the file the child actually wrote; extra_findings and
+  notices merged; intrusive actions confirmed in a dialog before `--yes`;
+  safe-mode toggle (`M`); secrets in password fields and passed via env.
+
+### Added
+- `--resume`, `--allow-large-target`, `--plugins`, `--web-flow FILE`
+  (session_flows, previously unreachable), `--web-login` / `--web-login-creds`.
+- `core/stdio.py`, `core/childproc.py`, `core/notices.py`, `core/hostkey.py`,
+  `core/port_lists.py`.
+
 ## [Unreleased] — Phase 73: Advanced web-application cluster
 
 Closes six limitations-doc gaps, all offline-verified (no mock data):

@@ -13,7 +13,7 @@ modify entries. Format:
         "key": "v",
         "label": "✅ Verify probes",
         "flags": ["--ports", "top1000", "--verify-cves", "--no-arp"],
-        "description": "Heartbleed/MS17/Shellshock/+18 more"
+        "description": "Shellshock/BlueKeep/Log4Shell/ProxyShell/Apache"
       },
       ...
     ]
@@ -21,7 +21,10 @@ modify entries. Format:
 
 Each action's `flags` get appended to the explotica subprocess command for
 the selected host(s). Use `--from-json-merge` as a sentinel to skip target
-and re-enrich the existing scan instead.
+and re-enrich the existing scan instead. `flags` may be a JSON list (preferred)
+or one string, which is split shell-style. `"{prompt:NAME}"` tokens are asked
+for when the action runs. Any action that would run active or intrusive checks
+asks for authorization before it starts.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 from pathlib import Path
 from typing import Optional
 
@@ -41,14 +45,15 @@ DEFAULT_HOST_ACTIONS = [
         "key": "a",
         "label": "🔥 Full re-scan (all the things)",
         "flags": ["--ports", "top1000", "--all-the-things", "--turbo"],
-        "description": "Every passive + active module. Authorized scans only."
+        "description": "Every module incl. INTRUSIVE attacks (lockout risk). "
+                       "Authorized scans only."
     },
     {
         "key": "v",
-        "label": "✅ Verify probes (Heartbleed/MS17/Shellshock/+18)",
+        "label": "✅ Verify probes (Shellshock/BlueKeep/Log4Shell/ProxyShell/Apache)",
         "flags": ["--ports", "top1000", "--verify-cves", "--verify-cves-v2",
                    "--no-arp"],
-        "description": "21 hand-written confirm-don't-exploit probes"
+        "description": "Hand-written confirm-don't-exploit probes"
     },
     {
         "key": "d",
@@ -95,9 +100,10 @@ DEFAULT_HOST_ACTIONS = [
     },
     {
         "key": "F",
-        "label": "🌐 Full-coverage everything (safe)",
+        "label": "🌐 Full-coverage (passive intel + active probes)",
         "flags": ["--ports", "top1000", "--full-coverage", "--ultra", "--no-arp"],
-        "description": "Comprehensive but skips active attacks"
+        "description": "Includes nmap vuln scripts, CVE verify and ICS probes; "
+                       "no credential/fuzz attacks"
     },
     {
         "key": "K",
@@ -174,3 +180,96 @@ def save_actions(actions: list[dict]) -> Path:
 def reset_to_defaults() -> Path:
     """Restore the default actions; returns the config path."""
     return save_actions(DEFAULT_HOST_ACTIONS)
+
+
+# ── Validation ───────────────────────────────────────────────────────────
+def split_flags(text: str) -> list[str]:
+    """Split a flag string shell-style.
+
+    On Windows backslashes are kept literally (paths like C:\\scans\\x.json),
+    while quotes still group words. Raises ValueError on unbalanced quotes.
+    """
+    lex = shlex.shlex(text, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if os.name == "nt":
+        lex.escape = ""
+    return list(lex)
+
+
+def normalize_action(raw: object) -> tuple[Optional[dict], Optional[str]]:
+    """Validate one action entry. Returns (action, None) or (None, reason).
+
+    The normalized action always has a one-character `key`, a str `label`
+    and `description`, and `flags` that is either None (prompt for custom
+    flags) or a list of strings. A string `flags` value is split shell-style
+    instead of being exploded into single characters.
+    """
+    if not isinstance(raw, dict):
+        return None, "entry is not a JSON object"
+    key = raw.get("key")
+    if (not isinstance(key, str) or len(key) != 1 or key.isspace()
+            or not key.isprintable()):
+        return None, f"invalid key {key!r} (must be one printable character)"
+    flags = raw.get("flags")
+    norm: Optional[list[str]]
+    if flags is None:
+        norm = None
+    elif isinstance(flags, str):
+        try:
+            norm = split_flags(flags)
+        except ValueError as e:
+            return None, f"action {key!r}: cannot parse flags string ({e})"
+    elif isinstance(flags, (list, tuple)):
+        if not all(isinstance(f, (str, int, float)) for f in flags):
+            return None, f"action {key!r}: every flag must be a string"
+        norm = [str(f) for f in flags]
+    else:
+        return None, f"action {key!r}: 'flags' must be a list, a string or null"
+    if norm is not None and not norm:
+        return None, f"action {key!r}: 'flags' is empty"
+    return {
+        "key": key,
+        "label": str(raw.get("label") or key),
+        "flags": norm,
+        "description": str(raw.get("description") or ""),
+    }, None
+
+
+def load_actions_checked() -> tuple[list[dict], list[str]]:
+    """Load + validate actions. Returns (actions, warnings for the user).
+
+    Invalid entries are skipped (with a warning); duplicate keys keep the
+    first entry. If nothing valid remains, the defaults are used.
+    """
+    warnings: list[str] = []
+    p = config_path()
+    raw: list = []
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            raw = data.get("host_actions") if isinstance(data, dict) else None
+            if not isinstance(raw, list):
+                warnings.append(f"{p}: no 'host_actions' list — using defaults")
+                raw = []
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            warnings.append(f"{p}: unreadable ({e}) — using defaults")
+            raw = []
+    else:
+        raw = load_actions()   # seeds the file on first run
+    actions: list[dict] = []
+    seen: set[str] = set()
+    for i, entry in enumerate(raw, 1):
+        act, err = normalize_action(entry)
+        if err:
+            warnings.append(f"action #{i} skipped: {err}")
+            continue
+        if act["key"] in seen:
+            warnings.append(f"action #{i} skipped: key {act['key']!r} is "
+                            "already used")
+            continue
+        seen.add(act["key"])
+        actions.append(act)
+    if not actions:
+        actions = [normalize_action(a)[0] for a in DEFAULT_HOST_ACTIONS]
+    return actions, warnings

@@ -1149,8 +1149,7 @@ class ExploticaShell(cmd.Cmd):
         return False
 
     def do_tui(self, arg: str) -> bool:
-        if not self._require_scan():
-            return False
+        """Open the TUI on the loaded scan, or empty (Setup / History)."""
         try:
             import textual  # noqa: F401
         except ImportError:
@@ -1158,10 +1157,13 @@ class ExploticaShell(cmd.Cmd):
             console.print("  Install:  [cyan]pip install textual[/cyan]")
             console.print("  Or alternatively use the web dashboard:  [cyan]dashboard[/cyan]")
             return False
+        from .tui import run
+        if self.scan_result is None:
+            run(None)            # empty state: Setup a scan or open History
+            return False
         path = self._ensure_on_disk()
         if path is None:
             return False
-        from .tui import run
         run(str(path))
         return False
 

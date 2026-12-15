@@ -71,8 +71,7 @@ def fingerprint_mysql(host: str, port: int = 3306,
         return None
     if not data or len(data) < 6:
         return None
-    # Packet length is little-endian 3 bytes
-    pkt_len = data[0] | (data[1] << 8) | (data[2] << 16)
+    # Bytes 0-2: little-endian packet length (not needed); byte 3: sequence id
     if data[4] != 10:  # protocol version
         return None
     # Find null terminator after byte 5 → version string

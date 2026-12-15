@@ -116,8 +116,6 @@ async def _crawl_async(url: str, *,
             # Recurse to same-origin links
             for link in set(links):
                 try:
-                    abs_url = page.url
-                    # Use urljoin via JS-like behavior: we already have page.url
                     from urllib.parse import urljoin
                     full = urljoin(current_url, link)
                 except Exception:

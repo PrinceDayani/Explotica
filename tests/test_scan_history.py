@@ -57,7 +57,7 @@ def test_corrupt_file_is_a_row_not_a_crash(scans_dir):
     broken = next(m for m in H.list_scans(scans_dir) if m.name == "broken.json")
     assert broken.ok is False
     assert broken.error
-    assert broken.row()[0].startswith("[corrupt]")
+    assert broken.row()[0].startswith("(corrupt)")   # not markup-shaped
 
 
 # ── Ranking ───────────────────────────────────────────────────────────────────

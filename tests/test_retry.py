@@ -192,9 +192,9 @@ def test_non_transient_errors_are_not_retried():
         calls = []
 
         @retry(max_attempts=4, base_delay=0)
-        def f():
-            calls.append(1)
-            raise exc
+        def f(_exc=exc, _calls=calls):
+            _calls.append(1)
+            raise _exc
         with pytest.raises(type(exc)):
             f()
         assert calls == [1], type(exc).__name__

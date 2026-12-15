@@ -32,7 +32,7 @@ def check_ftp_anonymous(host: str, port: int = 21,
             sock.close()
             return None
         sock.sendall(b"USER anonymous\r\n")
-        r1 = sock.recv(512)
+        sock.recv(512)            # consume the 331 "need password" reply
         sock.sendall(b"PASS anonymous@\r\n")
         r2 = sock.recv(512)
         sock.sendall(b"QUIT\r\n")

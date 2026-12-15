@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -52,7 +52,7 @@ class ScanMeta:
     def row(self) -> tuple[str, ...]:
         """Columns for a (target, hosts, ports, cves, age, file) table."""
         if not self.ok:
-            return (f"[corrupt] {self.name}", "-", "-", "-",
+            return (f"(corrupt) {self.name}", "-", "-", "-",
                     _fmt_age(self.mtime), self.name)
         cve = str(self.cve_count) + (f" ({self.kev_count} KEV)"
                                      if self.kev_count else "")
