@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-from ..core.models import CVE, Host, Port
+from ..core.models import Host, Port
 from .nvd import lookup_cves
 
 log = logging.getLogger(__name__)
@@ -18,8 +19,8 @@ log = logging.getLogger(__name__)
 # Order matters: more specific patterns should come first.
 _BANNER_PATTERNS: list[tuple[re.Pattern, str, str]] = [
     # ── SSH ───────────────────────────────────────────────────────────
-    # OpenSSH version can be like 7.4, 7.4p1, 8.2p1 — strip the p-suffix
-    # because NVD CPEs use plain X.Y for the major version.
+    # OpenSSH version can be like 7.4, 7.4p1, 8.2p1. The port keeps the
+    # human form; nvd.lookup_cves splits it into CPE version=8.2 update=p1.
     (re.compile(r"SSH-\d+\.\d+-OpenSSH[_-](?P<v>\d+\.\d+(?:p\d+)?)", re.I),
      "openbsd", "openssh"),
     (re.compile(r"SSH-\d+\.\d+-dropbear[_ ]?(?P<v>\d+\.\d+(?:\.\d+)?)", re.I),
@@ -64,10 +65,21 @@ _BANNER_PATTERNS: list[tuple[re.Pattern, str, str]] = [
      "exim", "exim"),
 
     # ── Databases ─────────────────────────────────────────────────────
-    (re.compile(r"MySQL.*?(?P<v>\d+\.\d+\.\d+)", re.I),
-     "oracle", "mysql"),
-    (re.compile(r"MariaDB.*?(?P<v>\d+\.\d+\.\d+)", re.I),
+    # MariaDB MUST be checked before MySQL. MariaDB advertises itself to
+    # MySQL clients as "5.5.5-<real version>-MariaDB…"; reading that as
+    # MySQL 5.5.5 floods the report with unrelated Oracle MySQL CVEs.
+    # Raw handshake form: "5.5.5-10.6.12-MariaDB-log" / "10.11.2-MariaDB".
+    (re.compile(r"(?:^|[^\d.])(?:5\.5\.5-)?(?P<v>\d+\.\d+\.\d+)"
+                r"[\w.+~:]*?-MariaDB", re.I),
      "mariadb", "mariadb"),
+    # Decorated form: "MariaDB 10.6.12", "MariaDB v5.5.5-10.6.12-MariaDB".
+    (re.compile(r"MariaDB[\s/:v-]{0,4}(?:5\.5\.5-)?(?P<v>\d+\.\d+\.\d+)",
+                re.I),
+     "mariadb", "mariadb"),
+    # MySQL — never for a banner that mentions MariaDB anywhere.
+    (re.compile(r"^(?!.*mariadb).*?MySQL[^\d\n]{0,20}(?P<v>\d+\.\d+\.\d+)",
+                re.I | re.S),
+     "oracle", "mysql"),
     (re.compile(r"PostgreSQL\s+(?P<v>[\d.]+)", re.I),
      "postgresql", "postgresql"),
 
@@ -105,10 +117,45 @@ def parse_banner(banner: Optional[str]) -> Optional[tuple[str, str, str]]:
     return None
 
 
+def merge_cves(port: Port, new_cves) -> int:
+    """Merge CVEs into port.cves, deduplicating by id. Returns # added.
+
+    Existing entries (from nmap, db_fingerprint, an earlier run) are kept
+    together with their EPSS/KEV data; an incoming duplicate only fills in
+    fields the existing entry lacks.
+    """
+    by_id = {c.id: c for c in port.cves}
+    added = 0
+    for c in new_cves or []:
+        cur = by_id.get(c.id)
+        if cur is None:
+            cur = dataclasses.replace(c)   # never share objects across ports
+            port.cves.append(cur)
+            by_id[c.id] = cur
+            added += 1
+            continue
+        if cur.cvss is None and c.cvss is not None:
+            cur.cvss = c.cvss
+        if cur.severity in (None, "", "UNKNOWN") and c.severity:
+            cur.severity = c.severity
+        if not cur.summary and c.summary:
+            cur.summary = c.summary
+        if not cur.published and c.published:
+            cur.published = c.published
+        if cur.epss_score is None and c.epss_score is not None:
+            cur.epss_score = c.epss_score
+            cur.epss_percentile = c.epss_percentile
+        cur.in_kev = cur.in_kev or c.in_kev
+    port.cves.sort(key=lambda x: -(x.cvss or 0))
+    return added
+
+
 def enrich_port(ip: str, port: Port) -> Port:
     """Fill in product/version/cves on a Port. Tries:
        1. Original regex set (banner parser)
        2. Service fingerprint DB (port + response → service)
+       3. Product fields already set by a protocol probe / fingerprint
+    New CVEs are MERGED into port.cves (never replacing nmap/db CVEs).
     """
     match = parse_banner(port.banner)
     if not match:
@@ -125,6 +172,9 @@ def enrich_port(ip: str, port: Port) -> Port:
         except Exception as e:
             log.debug("fp_db lookup failed for %s:%d: %s",
                       ip, port.number, e)
+    if (not match or not match[2]) and port.product_vendor \
+            and port.product_name and port.product_version:
+        match = (port.product_vendor, port.product_name, port.product_version)
     if not match:
         log.debug("vulnscan %s:%d — no banner pattern matched (%s)",
                   ip, port.number, (port.banner or "")[:80])
@@ -132,17 +182,32 @@ def enrich_port(ip: str, port: Port) -> Port:
     vendor, product, version = match
     port.product_vendor = vendor
     port.product_name = product
-    port.product_version = version
+    if version:
+        port.product_version = version
+    if not version:
+        return port
     log.info("vulnscan %s:%d — parsed %s:%s:%s, querying NVD…",
              ip, port.number, vendor, product, version)
     try:
-        port.cves = lookup_cves(vendor, product, version)
+        cves = lookup_cves(vendor, product, version)
     except Exception as e:
         log.warning("CVE lookup failed for %s:%d (%s %s): %s",
                     ip, port.number, product, version, e)
+        try:
+            from ..core.notices import add_notice
+            add_notice("nvd", "CVE lookup raised an error; CVE data for "
+                       "these services is incomplete", "error",
+                       target=f"{ip}:{port.number}")
+        except Exception:  # noqa: BLE001
+            pass
         return port
-    log.info("vulnscan %s:%d — %d CVE(s) for %s:%s:%s",
-             ip, port.number, len(port.cves), vendor, product, version)
+    if getattr(cves, "ok", True) is False:
+        log.warning("vulnscan %s:%d — NVD lookup for %s %s did not complete "
+                    "(%s); CVE list is incomplete", ip, port.number, product,
+                    version, getattr(cves, "error", "unknown error"))
+    added = merge_cves(port, cves)
+    log.info("vulnscan %s:%d — %d CVE(s) for %s:%s:%s (%d new)",
+             ip, port.number, len(cves), vendor, product, version, added)
     return port
 
 

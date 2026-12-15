@@ -22,8 +22,10 @@ Output format (`searchsploit -j <query>`):
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import re
 import shutil
 import subprocess
 from concurrent.futures import Future
@@ -33,6 +35,9 @@ from typing import Optional
 from ..core.models import Exploit, Host, Port
 
 log = logging.getLogger(__name__)
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
+_EXPLOIT_FIELDS = {f.name for f in dataclasses.fields(Exploit)}
 
 
 def searchsploit_available() -> bool:
@@ -54,6 +59,13 @@ def _lookup_uncached(query: str, timeout: int = 30) -> list[Exploit]:
         )
     except subprocess.TimeoutExpired:
         log.warning("searchsploit timed out for %s", query)
+        try:
+            from ..core.notices import add_notice
+            add_notice("searchsploit", "searchsploit timed out; exploit "
+                       "availability for the listed products is unknown",
+                       "warning", target=query)
+        except Exception:  # noqa: BLE001
+            pass
         return []
     except FileNotFoundError:
         log.warning("searchsploit not installed — skipping")
@@ -74,18 +86,70 @@ def _lookup_uncached(query: str, timeout: int = 30) -> list[Exploit]:
     for entry in data.get("RESULTS_EXPLOIT", []):
         edb_id = entry.get("EDB-ID")
         url = f"https://www.exploit-db.com/exploits/{edb_id}" if edb_id else None
-        results.append(Exploit(
-            title=entry.get("Title", "(no title)"),
-            edb_id=str(edb_id) if edb_id else None,
-            path=entry.get("Path"),
-            type=entry.get("Type"),
-            platform=entry.get("Platform"),
-            author=entry.get("Author"),
-            date=entry.get("Date_Published") or entry.get("Date"),
-            url=url,
-            source="searchsploit",
-        ))
+        kwargs = {
+            "title": entry.get("Title", "(no title)"),
+            "edb_id": str(edb_id) if edb_id else None,
+            "path": entry.get("Path"),
+            "type": entry.get("Type"),
+            "platform": entry.get("Platform"),
+            "author": entry.get("Author"),
+            "date": entry.get("Date_Published") or entry.get("Date"),
+            "url": url,
+            "source": "searchsploit",
+        }
+        # searchsploit's "Codes" ("CVE-2021-41773;OSVDB-…") links an exploit
+        # to specific CVEs; prioritize.py uses that to boost only those CVEs.
+        # Stored only if the Exploit model has a `cves` field.
+        if "cves" in _EXPLOIT_FIELDS:
+            kwargs["cves"] = sorted({m.group(0).upper() for m in
+                                     _CVE_RE.finditer(str(entry.get("Codes") or ""))})
+        results.append(Exploit(**kwargs))
     return results
+
+
+# NVD CPE product slugs / nmap product strings → the names Exploit-DB titles
+# actually use. searchsploit requires every query term to appear in a title,
+# so "http_server 2.4.49" finds nothing while "Apache 2.4.49" does.
+_SEARCH_NAMES: dict[str, str] = {
+    "http_server": "Apache",
+    "apache httpd": "Apache",
+    "apache": "Apache",
+    "internet_information_services": "IIS",
+    "microsoft iis httpd": "IIS",
+    "dropbear_ssh": "Dropbear",
+    "dropbear sshd": "Dropbear",
+    "filezilla_server": "FileZilla Server",
+    "pure-ftpd": "Pure-FTPd",
+    "openssh": "OpenSSH",
+    "proftpd": "ProFTPd",
+    "vsftpd": "vsftpd",
+    "mysql": "MySQL",
+    "mariadb": "MariaDB",
+    "postgresql": "PostgreSQL",
+    "exim": "Exim",
+    "exim smtpd": "Exim",
+    "postfix": "Postfix",
+    "postfix smtpd": "Postfix",
+    "nginx": "nginx",
+    "lighttpd": "lighttpd",
+    "samba smbd": "Samba",
+    "libssh": "libssh",
+}
+
+
+def search_terms(product: str, version: Optional[str] = None) -> str:
+    """Build a searchsploit query from a product name + version.
+
+    Uses the human product name and the BASE numeric version: "8.2p1" →
+    "8.2", "2.4.41 Ubuntu" → "2.4.41", "10.6.12-MariaDB" → "10.6.12".
+    """
+    key = (product or "").strip().lower()
+    name = _SEARCH_NAMES.get(key) or key.replace("_", " ").strip()
+    base = ""
+    if version:
+        m = re.match(r"\s*v?(\d+(?:\.\d+)*)", version)
+        base = m.group(1) if m else ""
+    return f"{name} {base}".strip()
 
 
 def lookup_exploits(product: str, version: Optional[str] = None,
@@ -99,10 +163,9 @@ def lookup_exploits(product: str, version: Optional[str] = None,
     if not searchsploit_available():
         return []
 
-    # Construct query string. Searchsploit does fuzzy matching, so include
-    # version when we have it for tighter matches.
-    query = f"{product} {version}" if version else product
-    query = query.strip()
+    query = search_terms(product, version)
+    if not query:
+        return []
 
     with _inflight_lock:
         fut = _inflight.get(query)

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Optional, Pattern
+from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -139,10 +139,23 @@ FINGERPRINT_DB: list[dict] = [
         "ports": (3306,),
         "probe": None,
         "vendor": None,
+        # Raw greeting: [len:3][seq=0][proto 0x0a]<version>\0 ; MariaDB 10+
+        # sends "5.5.5-<real>-MariaDB", so MariaDB is matched FIRST and its
+        # version taken after the 5.5.5- compatibility prefix. The decorated
+        # forms ("MariaDB 10.6.12 (...)", "MySQL 8.0.33") are what
+        # banners._clean_text stores in Port.banner.
         "match": [
-            (re.compile(rb"^.{4}.\x00(?P<version>[0-9.]+)[^\x00]*MariaDB", re.S),
+            (re.compile(rb"^[\s\S]{3}\x00[\x09\x0a](?:5\.5\.5-)?"
+                        rb"(?P<version>\d+\.\d+\.\d+)[^\x00]*MariaDB"),
              {"vendor": "mariadb", "product": "mariadb"}),
-            (re.compile(rb"^.{4}.\x00(?P<version>[0-9.]+)", re.S),
+            (re.compile(rb"^[\s\S]{3}\x00[\x09\x0a](?P<version>\d+\.\d+\.\d+)"),
+             {"vendor": "oracle", "product": "mysql"}),
+            (re.compile(rb"(?:5\.5\.5-)?(?P<version>\d+\.\d+\.\d+)-MariaDB", re.I),
+             {"vendor": "mariadb", "product": "mariadb"}),
+            (re.compile(rb"(?<!/)\bMariaDB[ /v]*(?P<version>\d+\.\d+\.\d+)", re.I),
+             {"vendor": "mariadb", "product": "mariadb"}),
+            # legacy "MySQL/MariaDB v<ver>" decoration without "-MariaDB" = MySQL
+            (re.compile(rb"\bMySQL(?:/MariaDB)?[ /v]*(?P<version>\d+\.\d+\.\d+)", re.I),
              {"vendor": "oracle", "product": "mysql"}),
         ],
     },

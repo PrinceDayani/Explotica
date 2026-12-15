@@ -164,57 +164,33 @@ def probe_memcached(host: str, port: int = 11211, timeout: float = 3.0) -> Probe
 
 # ── MongoDB (port 27017) ──────────────────────────────────────────────────
 def probe_mongodb(host: str, port: int = 27017, timeout: float = 3.0) -> ProbeResult:
-    """Send a 'isMaster' OP_QUERY; returns server version + topology."""
+    """OP_MSG hello + buildInfo (OP_QUERY fallback for pre-3.6 servers).
+
+    The old probe sent an OP_QUERY with a mis-sized BSON document (removed
+    in MongoDB 6.0 anyway) and labelled ANY reply "no auth". Auth status is
+    now reported only from evidence: listDatabases succeeding (no auth) or
+    being refused (auth required); otherwise "auth status unknown".
+    """
+    from .mongo_wire import fingerprint as mongo_fingerprint
     try:
-        # OP_QUERY wire protocol — flags=0, fullCollectionName='admin.$cmd',
-        # numberToSkip=0, numberToReturn=1, query={isMaster:1}
-        query_bson = (
-            b"\x14\x00\x00\x00"          # document length 20
-            b"\x10isMaster\x00"            # int32 field 'isMaster'
-            b"\x01\x00\x00\x00"          # value 1
-            b"\x00"                       # terminating null
-        )
-        coll = b"admin.$cmd\x00"
-        body = (
-            struct.pack("<I", 0)            # flags
-            + coll
-            + struct.pack("<II", 0, 1)       # skip, return
-            + query_bson
-        )
-        # Message header: msgLen, requestID, responseTo, opCode=2004 (OP_QUERY)
-        msg = (
-            struct.pack("<IIII", 16 + len(body), 1, 0, 2004)
-            + body
-        )
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(msg)
-        data = sock.recv(8192)
-        sock.close()
-    except (socket.timeout, OSError, struct.error):
+        info = mongo_fingerprint(host, port, timeout=timeout)
+    except Exception as e:  # noqa: BLE001 — a probe must never crash the scan
+        log.debug("MongoDB probe %s:%d failed: %s", host, port, e)
         return None
-    if not data:
+    if not info:
         return None
-    # Extract any embedded string runs as a coarse approximation
-    text = data.decode("utf-8", errors="replace")
-    # Look for version markers like 'maxWireVersion' or printable strings
-    version = None
-    if b"version" in data:
-        # Find an ASCII version string after 'version' field
-        i = data.find(b"version") + 7
-        # version stored as cstring length+bytes; rough extract
-        for j in range(i, min(i + 50, len(data))):
-            if 0x30 <= data[j] <= 0x39:  # digit
-                end = j
-                while end < len(data) and (
-                    0x30 <= data[end] <= 0x39 or data[end] in (0x2e,)
-                ):
-                    end += 1
-                if end > j + 2:
-                    version = data[j:end].decode("ascii", "ignore")
-                    break
-    label = f"MongoDB v{version}" if version else "MongoDB responsive (no auth)"
-    return (label, "mongodb", "mongodb", version)
+    version = info.get("version")
+    auth = info.get("auth_required")
+    if auth is False:
+        auth_txt = "NO AUTH — listDatabases allowed unauthenticated"
+    elif auth is True:
+        auth_txt = "auth required"
+    else:
+        auth_txt = "auth status unknown"
+    ver_txt = (f"v{version}" if version
+               else (f"(version {info['version_hint']})"
+                     if info.get("version_hint") else "(version unknown)"))
+    return (f"MongoDB {ver_txt} ({auth_txt})", "mongodb", "mongodb", version)
 
 
 # ── PostgreSQL (port 5432) ────────────────────────────────────────────────
@@ -246,30 +222,33 @@ def probe_postgres(host: str, port: int = 5432, timeout: float = 3.0) -> ProbeRe
 
 # ── MySQL / MariaDB (port 3306) ───────────────────────────────────────────
 def probe_mysql(host: str, port: int = 3306, timeout: float = 3.0) -> ProbeResult:
-    """Read the server's initial handshake packet — it includes version."""
+    """Read the server's initial handshake packet — it includes version.
+
+    MariaDB 10+ announces "5.5.5-<real version>-MariaDB…" for old-client
+    compatibility; reporting that as MySQL 5.5.5 flooded results with
+    Oracle-MySQL-5.5 CVEs. The real product/version is decoded by
+    banners.parse_mysql_handshake (MariaDB checked before MySQL).
+    """
+    from .banners import mysql_banner_text, parse_mysql_handshake
     try:
         sock = socket.create_connection((host, port), timeout=timeout)
         sock.settimeout(timeout)
-        data = sock.recv(1024)
-        sock.close()
+        try:
+            data = sock.recv(1024)
+        finally:
+            sock.close()
     except (socket.timeout, OSError):
         return None
-    if not data or len(data) < 16:
+    if not data:
         return None
-    # First 4 bytes are packet length + sequence. Then 1 byte protocol version.
-    # Then null-terminated server version string.
-    try:
-        idx = 5  # skip packet header (4) + protocol version byte (1)
-        end = data.index(b"\x00", idx)
-        version_str = data[idx:end].decode("ascii", "ignore")
-    except (ValueError, IndexError):
-        return ("MySQL/MariaDB handshake responsive", "mysql", "mysql", None)
-    vendor = product = "mysql"
-    if "MariaDB" in version_str:
-        vendor, product = "mariadb", "mariadb"
-    # Strip the suffix to get a clean numeric version
-    clean = version_str.split("-")[0]
-    return (f"MySQL/MariaDB v{version_str}", vendor, product, clean)
+    info = parse_mysql_handshake(data)
+    if not info:
+        return None
+    if info["product"] == "MariaDB":
+        vendor = product = "mariadb"
+    else:
+        vendor, product = "oracle", "mysql"
+    return (mysql_banner_text(info), vendor, product, info.get("version"))
 
 
 # ── IPP / Printers (port 631) ─────────────────────────────────────────────

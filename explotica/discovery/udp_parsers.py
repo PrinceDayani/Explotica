@@ -239,17 +239,53 @@ def parse_ike(data: bytes) -> Optional[dict]:
 
 
 # ── IPMI Get Channel Authentication Capabilities ──────────────────────────────
+def _ipmi_message(data: bytes) -> Optional[bytes]:
+    """Return the IPMI message (rqAddr … checksum) from an RMCP datagram.
+
+    RMCP header (4) + IPMI 1.5 session header: auth type (1), sequence (4),
+    session id (4), [16-byte auth code when auth type != NONE], msg len (1).
+    """
+    if len(data) < 14 or data[0] != 0x06 or (data[3] & 0x1F) != 0x07:
+        return None
+    off = 4
+    auth_type = data[off]
+    off += 1 + 4 + 4
+    if auth_type not in (0x00, 0x06):         # 0x06 = RMCP+ (no 1.5 authcode)
+        off += 16
+    if len(data) <= off:
+        return None
+    msg_len = data[off]
+    msg = data[off + 1:off + 1 + msg_len]
+    return msg if len(msg) >= 7 else None
+
+
 def parse_ipmi(data: bytes) -> Optional[dict]:
-    # RMCP(4) + session(9) + msg_len(1) + msg... completion code at body[6].
-    if len(data) < 22:
+    """Decode a Get Channel Authentication Capabilities response.
+
+    IPMI v2.0 spec, table 22-15 (response data after the completion code):
+      byte 1  channel number
+      byte 2  auth type support: bit7 = v2.0 extended data present,
+              bit5 OEM, bit4 straight password, bit2 MD5, bit1 MD2, bit0 NONE
+      byte 3  bit5 KG status (1 = non-default KG set — a HARDENING signal),
+              bit4 per-message authentication DISABLED,
+              bit3 user-level authentication DISABLED,
+              bit2 non-null usernames enabled,
+              bit1 null usernames enabled,
+              bit0 anonymous login enabled (null user + null password)
+      byte 4  (v2.0) bit1 supports IPMI 2.0 / RMCP+, bit0 supports IPMI 1.5
+    The old parser read bit5 (KG) as "null user" and bit4 as "anonymous",
+    flagging hardened BMCs high while truly anonymous ones stayed medium.
+    """
+    msg = _ipmi_message(data)
+    if msg is None:
         return {"responded": True, "raw_bytes": len(data)}
-    msg = data[14:]
+    # msg: rqAddr, netFn/LUN, chk1, rsAddr, rqSeq, cmd, completion, data…
     if len(msg) < 9:
         return {"responded": True, "ipmi": True}
     comp_code = msg[6]
     chan = msg[7]
     auth_byte = msg[8]
-    out = {
+    out: dict = {
         "responded": True,
         "ipmi": True,
         "channel": chan & 0x0F,
@@ -260,17 +296,35 @@ def parse_ipmi(data: bytes) -> Optional[dict]:
     if comp_code != 0:
         out["completion_code"] = f"0x{comp_code:02x}"
         return out
-    # Auth-type support byte: bit0 none, bit1 MD2, bit2 MD5, bit4 straight-pwd.
     out["auth_none"] = bool(auth_byte & 0x01)
+    out["auth_md2"] = bool(auth_byte & 0x02)
     out["auth_md5"] = bool(auth_byte & 0x04)
+    out["auth_straight_password"] = bool(auth_byte & 0x10)
     if len(msg) > 9:
         caps = msg[9]
-        out["null_user"] = bool(caps & 0x20)
-        out["anonymous_login"] = bool(caps & 0x10)
-        if caps & 0x30:
-            out["finding"] = ("IPMI allows null/anonymous login — "
-                              "credential-free BMC access")
-            out["severity"] = "high"
+        out["anonymous_login"] = bool(caps & 0x01)
+        out["null_usernames"] = bool(caps & 0x02)
+        out["null_user"] = out["null_usernames"]          # legacy key
+        out["non_null_usernames"] = bool(caps & 0x04)
+        out["user_level_auth_disabled"] = bool(caps & 0x08)
+        out["per_message_auth_disabled"] = bool(caps & 0x10)
+        out["kg_nondefault"] = bool(caps & 0x20)
+        issues: list[str] = []
+        if out["anonymous_login"]:
+            issues.append("anonymous login (null user + null password) enabled")
+        if out["null_usernames"]:
+            issues.append("null usernames enabled")
+        if out["auth_none"]:
+            issues.append("authentication type NONE accepted")
+        if issues:
+            out["finding"] = "IPMI " + "; ".join(issues)
+            out["severity"] = ("high" if out["anonymous_login"] or out["auth_none"]
+                               else "medium")
+    if len(msg) > 10 and auth_byte & 0x80:
+        ext = msg[10]
+        out["supports_ipmi_2_0"] = bool(ext & 0x02)
+        out["supports_ipmi_1_5"] = bool(ext & 0x01)
+        out["ipmi_2_0"] = out["supports_ipmi_2_0"] or out["ipmi_2_0"]
     return out
 
 

@@ -17,7 +17,10 @@ Output: 0-100 with categorical bucket + plain-English reason string.
 
 from __future__ import annotations
 
+import re
 from typing import Optional
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
 
 
 # Weight constants — tunable. Sum of weights determines max score.
@@ -55,76 +58,127 @@ def score_cve(cvss: Optional[float] = None,
               service: Optional[str] = None,
               port: Optional[int] = None,
               exposure_factor: float = 1.0) -> dict:
-    """Return {score, bucket, reasons} for one CVE finding.
+    """Return {score, bucket, reasons, components, signals, missing_signals}.
+
+    The score is normalised over the signals that are actually AVAILABLE:
+    a CVE whose EPSS score could not be fetched is scored on CVSS (plus any
+    KEV / exploit / exposure boosts) instead of having EPSS counted as 0 —
+    otherwise a CVSS 10.0 CVE with no EPSS data lands in LOW. KEV, exploit
+    and exposure are boosts: present → counted in numerator and
+    denominator; absent → ignored (absence is usually "unknown").
 
     exposure_factor: 1.0 = internal LAN; 1.5+ if internet-facing.
     """
     reasons: list[str] = []
     parts: list[tuple[str, float]] = []
+    weights: list[float] = []
+    missing: list[str] = []
 
     # CVSS (normalize 0-10 → 0-25)
     if cvss is not None:
         c = min(max(cvss, 0), 10) / 10.0 * _W_CVSS
         parts.append(("CVSS", c))
+        weights.append(_W_CVSS)
         if cvss >= 9.0:
             reasons.append(f"CVSS {cvss:.1f} (critical)")
+    else:
+        missing.append("CVSS")
 
     # EPSS (already 0-1)
     if epss is not None:
         e = min(max(epss, 0), 1) * _W_EPSS
         parts.append(("EPSS", e))
+        weights.append(_W_EPSS)
         if epss >= 0.5:
             reasons.append(f"EPSS {epss:.2f} (likely exploited)")
+    else:
+        missing.append("EPSS")
 
     # KEV — binary boost
     if in_kev:
         parts.append(("KEV", _W_KEV))
+        weights.append(_W_KEV)
         reasons.append("CISA KEV (actively exploited)")
 
-    # Has exploit (PoC or weaponized)
+    # Has exploit (PoC or weaponized) linked to THIS CVE
     if has_exploit:
         parts.append(("ExploitAvail", _W_EXPLOIT))
+        weights.append(_W_EXPLOIT)
         reasons.append("Public exploit available")
 
     # Service exposure
     if service and service.lower() in _HIGH_EXPOSURE_SERVICES:
-        parts.append(("HighExpService", _W_EXPOSURE * exposure_factor))
+        w = _W_EXPOSURE * exposure_factor
+        parts.append(("HighExpService", w))
+        weights.append(w)
         reasons.append(f"High-exposure service: {service}")
 
-    raw = sum(s for _, s in parts)
-    max_possible = (_W_CVSS + _W_EPSS + _W_KEV + _W_EXPLOIT
-                    + (_W_EXPOSURE * exposure_factor))
-    score = round((raw / max_possible) * 100, 1) if max_possible > 0 else 0
+    raw = sum(v for _, v in parts)
+    denom = sum(weights)
+    score = round(min(100.0, (raw / denom) * 100), 1) if denom > 0 else 0.0
+    if "EPSS" in missing and cvss is not None:
+        reasons.append("EPSS unavailable; scored on the remaining signals")
+    if denom == 0:
+        reasons.append("no scoring signals available")
     return {
         "score": score,
         "bucket": _bucket(score),
         "reasons": reasons,
         "components": dict(parts),
+        "signals": [name for name, _ in parts],
+        "missing_signals": missing,
     }
 
 
+def _exploit_cve_ids(exploit: dict) -> set[str]:
+    """CVE ids an exploit record is linked to (``cves`` list, searchsploit
+    ``codes``, or a CVE id in its title)."""
+    ids: set[str] = set()
+    for c in exploit.get("cves") or []:
+        ids.add(str(c).upper())
+    blob = " ".join(str(exploit.get(k) or "") for k in ("codes", "title"))
+    ids.update(m.group(0).upper() for m in _CVE_RE.finditer(blob))
+    return ids
+
+
 def score_port(port_dict: dict, exposure_factor: float = 1.0) -> list[dict]:
-    """Score every CVE on one Port dict; returns sorted list (highest first)."""
+    """Score every CVE on one Port dict; returns sorted list (highest first).
+
+    An exploit boosts only the CVE(s) it is linked to — not every CVE on the
+    port. Exploits with no CVE link are reported as ``unlinked_exploits``.
+    """
     out: list[dict] = []
     service = port_dict.get("service")
     port_num = port_dict.get("number")
-    has_exploit = bool(port_dict.get("exploits"))
+    exploits = port_dict.get("exploits") or []
+    linked: set[str] = set()
+    unlinked = 0
+    for ex in exploits:
+        ids = _exploit_cve_ids(ex if isinstance(ex, dict) else {})
+        if ids:
+            linked |= ids
+        else:
+            unlinked += 1
 
     for cve in port_dict.get("cves", []):
+        cid = str(cve.get("id") or "").upper()
         result = score_cve(
             cvss=cve.get("cvss"),
             epss=cve.get("epss_score"),
             in_kev=cve.get("in_kev", False),
-            has_exploit=has_exploit,
+            has_exploit=cid in linked,
             service=service,
             port=port_num,
             exposure_factor=exposure_factor,
         )
-        out.append({
+        entry = {
             "cve_id": cve.get("id"),
             "host_port": f"{port_num}",
             **result,
-        })
+        }
+        if unlinked:
+            entry["unlinked_exploits"] = unlinked
+        out.append(entry)
     out.sort(key=lambda x: -x["score"])
     return out
 

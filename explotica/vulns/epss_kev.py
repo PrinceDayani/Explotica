@@ -60,43 +60,73 @@ def _fetch_url(url: str, timeout: float = 30.0) -> Optional[bytes]:
         return None
 
 
-def load_kev_catalog(force_refresh: bool = False) -> set[str]:
-    """Load CISA KEV catalog, return set of CVE IDs known-exploited.
+def _notice(message: str, level: str = "error") -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice("epss_kev", message, level)
+    except Exception:  # noqa: BLE001 — reporting must never break enrichment
+        pass
 
-    Cached on disk for 24h. Returns empty set on fetch failure.
+
+def _parse_kev(raw: bytes) -> set[str]:
+    data = json.loads(raw.decode("utf-8"))
+    vulns = data.get("vulnerabilities")
+    if not isinstance(vulns, list):
+        raise KeyError("vulnerabilities")
+    return {item["cveID"] for item in vulns}
+
+
+def load_kev_catalog(force_refresh: bool = False) -> Optional[set[str]]:
+    """Load CISA KEV catalog, return the set of known-exploited CVE IDs.
+
+    Cached on disk for 24h. Returns None when the catalog could not be
+    obtained — "KEV status unknown" — rather than an empty set, which would
+    read as "none of these CVEs are known-exploited". A failure is not
+    cached in-process, so the next call retries. A stale on-disk copy is
+    used (with a warning notice) when the live download fails.
     """
     global _kev_set
     with _kev_lock:
         if _kev_set is not None and not force_refresh:
             return _kev_set
 
-        # Try cache first
-        if not force_refresh and KEV_CACHE.exists():
-            age = time.time() - KEV_CACHE.stat().st_mtime
-            if age < KEV_TTL:
-                try:
-                    data = json.loads(KEV_CACHE.read_text(encoding="utf-8"))
-                    _kev_set = {item["cveID"] for item in data.get("vulnerabilities", [])}
-                    log.info("KEV: loaded %d CVE(s) from cache", len(_kev_set))
+        stale: Optional[set[str]] = None
+        if KEV_CACHE.exists():
+            try:
+                cached = _parse_kev(KEV_CACHE.read_bytes())
+                age = time.time() - KEV_CACHE.stat().st_mtime
+                if age < KEV_TTL and not force_refresh:
+                    _kev_set = cached
+                    log.info("KEV: loaded %d CVE(s) from cache", len(cached))
                     return _kev_set
-                except (json.JSONDecodeError, KeyError, OSError):
-                    pass
+                stale = cached
+            except (ValueError, KeyError, TypeError, OSError):
+                pass
 
         log.info("KEV: fetching catalog from CISA…")
         raw = _fetch_url(KEV_URL)
-        if raw is None:
-            _kev_set = set()
+        fresh: Optional[set[str]] = None
+        if raw is not None:
+            try:
+                fresh = _parse_kev(raw)
+            except (ValueError, KeyError, TypeError) as e:
+                log.warning("KEV parse failed: %s", e)
+        if fresh is not None:
+            try:
+                KEV_CACHE.write_bytes(raw)
+            except OSError as e:
+                log.debug("KEV cache write failed: %s", e)
+            _kev_set = fresh
+            log.info("KEV: %d known-exploited CVE(s) loaded", len(fresh))
             return _kev_set
-        try:
-            data = json.loads(raw.decode("utf-8"))
-            KEV_CACHE.write_bytes(raw)
-            _kev_set = {item["cveID"] for item in data.get("vulnerabilities", [])}
-            log.info("KEV: %d known-exploited CVE(s) loaded", len(_kev_set))
-            return _kev_set
-        except (json.JSONDecodeError, KeyError) as e:
-            log.warning("KEV parse failed: %s", e)
-            _kev_set = set()
-            return _kev_set
+        if stale is not None:
+            _notice("CISA KEV download failed; used an out-of-date cached "
+                    "catalog — recently added KEV entries may be missing",
+                    "warning")
+            return stale     # not memoised: the next call retries the fetch
+        _notice("CISA KEV catalog could not be downloaded; KEV status of "
+                "every CVE is UNKNOWN (not 'not exploited')")
+        return None
 
 
 def _epss_cache_path(cve_id: str) -> Path:
@@ -144,28 +174,38 @@ def fetch_epss_batch(cve_ids: list[str], batch_size: int = 100,
         return result
 
     # Batch the API calls — EPSS supports `?cve=CVE-1,CVE-2,...`
+    failed = 0
     for i in range(0, len(uncached), batch_size):
         batch = uncached[i:i + batch_size]
         params = urllib.parse.urlencode({"cve": ",".join(batch)})
         url = f"{EPSS_URL}?{params}"
         raw = _fetch_url(url, timeout=timeout)
-        if raw is None:
-            continue
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
+        data = None
+        if raw is not None:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                data = None
+        if not isinstance(data, dict):
+            failed += len(batch)
             continue
         for item in data.get("data", []):
             cid = item.get("cve")
             if not cid:
                 continue
-            payload = {
-                "epss": float(item.get("epss", 0.0)),
-                "percentile": float(item.get("percentile", 0.0)),
-            }
+            try:
+                payload = {
+                    "epss": float(item["epss"]),
+                    "percentile": float(item.get("percentile", 0.0)),
+                }
+            except (KeyError, TypeError, ValueError):
+                continue      # malformed row — leave this CVE unscored
             result[cid] = payload
             _epss_write_cache(cid, payload)
 
+    if failed:
+        _notice(f"EPSS lookup failed for {failed} CVE(s); their EPSS score "
+                "is UNKNOWN (prioritisation uses the remaining signals)")
     return result
 
 

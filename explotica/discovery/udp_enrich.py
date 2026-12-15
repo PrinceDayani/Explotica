@@ -46,19 +46,31 @@ def _encode_oid(arcs: tuple[int, ...]) -> bytes:
     return body
 
 
+def _ber_tlv(tag: int, content: bytes) -> bytes:
+    """BER TLV with a correct definite length (short or long form)."""
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    else:
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        length = bytes([0x80 | len(raw)]) + raw
+    return bytes([tag]) + length + content
+
+
 def build_snmp_get(oid_arcs: tuple[int, ...], community: bytes = b"public",
                    request_id: bytes = b"\x13\x37\x13\x37") -> bytes:
-    """Build a minimal SNMP v2c GetRequest for one OID (lengths assumed <128)."""
-    oid = _encode_oid(oid_arcs)
-    oid_tlv = b"\x06" + bytes([len(oid)]) + oid
-    vb = b"\x30" + bytes([len(oid_tlv) + 2]) + oid_tlv + b"\x05\x00"
-    vbs = b"\x30" + bytes([len(vb)]) + vb
-    rid = b"\x02\x04" + request_id
-    pdu_body = rid + b"\x02\x01\x00" + b"\x02\x01\x00" + vbs
-    pdu = b"\xa0" + bytes([len(pdu_body)]) + pdu_body
-    body = (b"\x02\x01\x01"
-            + b"\x04" + bytes([len(community)]) + community + pdu)
-    return b"\x30" + bytes([len(body)]) + body
+    """Build an SNMP v2c GetRequest for one OID. Every length field is
+    computed from the encoded content (long-form BER when >= 128)."""
+    oid_tlv = _ber_tlv(0x06, _encode_oid(oid_arcs))
+    vb = _ber_tlv(0x30, oid_tlv + b"\x05\x00")           # VarBind {oid, NULL}
+    vbs = _ber_tlv(0x30, vb)                               # VarBindList
+    pdu_body = (_ber_tlv(0x02, request_id)                 # request-id
+                + b"\x02\x01\x00" + b"\x02\x01\x00"        # error-status/index
+                + vbs)
+    pdu = _ber_tlv(0xA0, pdu_body)                         # GetRequest-PDU
+    body = (b"\x02\x01\x01"                               # version: v2c
+            + _ber_tlv(0x04, community) + pdu)
+    return _ber_tlv(0x30, body)
 
 
 def _snmp_extract_value(data: bytes, oid: bytes) -> Optional[object]:

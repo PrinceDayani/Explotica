@@ -8,8 +8,10 @@ venv/
 dist/
 build/
 scans/
-*.json
-!sample-scan.json
+# Scan output written at the repo root. NOT a global *.json ignore: package
+# data (e.g. explotica/credentialed/db_dispatch.json) must stay committable.
+/*.json
+*.checkpoint.json
 
 # Local agent/memory state — never commit
 .remember/

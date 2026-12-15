@@ -24,16 +24,18 @@ Or via the run_scan_async() entrypoint in scanner.py.
 from __future__ import annotations
 
 import asyncio
-import errno
 import logging
 import ssl
 from typing import Optional
 
-from ..fingerprint.banners import _identify_protocol, _clean_text
+from ..fingerprint.banners import (_identify_protocol, _clean_text,
+                                   looks_like_tls_rejection)
 from ..core.constants import USER_AGENT
 from ..core.models import Port
-from ..core.port_classifier import is_https, is_http_like, is_tls
-from .ports import _errno_to_state
+from ..core.port_classifier import is_tls
+from .ports import (_async_probe_one, _errno_to_state,  # noqa: F401 — re-export
+                    current_shutdown_token, filter_ports_by_state,
+                    report_interrupted, report_unmeasured)
 
 log = logging.getLogger(__name__)
 
@@ -61,66 +63,48 @@ async def async_probe_port(ip: str, port: int,
                             timeout: float = 0.4) -> Port:
     """Single async TCP-connect probe. ALWAYS returns a Port.
 
-    Phase 57 — classifies state from the OSError errno, matching the sync
-    ports.probe_tcp behavior. open / closed / filtered / unknown all have
-    structured reasons in state_reason.
+    Delegates to ports._async_probe_one — ONE implementation of the
+    state classification (Windows fast-RST socket option, errno/winerror
+    mapping, resource-exhaustion retry, process-wide socket budget).
     """
-    try:
-        fut = asyncio.open_connection(ip, port)
-        reader, writer = await asyncio.wait_for(fut, timeout=timeout)
-        # Connected — port is open. Close politely.
-        try:
-            writer.close()
-            try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
-            except (asyncio.TimeoutError, Exception):
-                pass
-        except Exception:
-            pass
-        return Port(number=port, protocol="tcp",
-                    state="open", state_reason="tcp-connect succeeded")
-    except asyncio.TimeoutError:
-        return Port(number=port, protocol="tcp",
-                    state="filtered", state_reason=f"timeout {timeout}s")
-    except ConnectionRefusedError:
-        return Port(number=port, protocol="tcp",
-                    state="closed", state_reason="RST received")
-    except OSError as e:
-        err = e.errno or 0
-        state, reason = _errno_to_state(err)
-        return Port(number=port, protocol="tcp",
-                    state=state, state_reason=reason)
+    return await _async_probe_one(ip, port, timeout)
 
 
 async def async_scan_ports(ip: str, ports: list[int],
                             timeout: float = 0.4,
                             concurrency: int = 2000,
                             include_closed: bool = True,
-                            include_filtered: bool = True
+                            include_filtered: bool = True,
+                            *, sem: Optional[asyncio.Semaphore] = None,
+                            token=None,
                             ) -> list[Port]:
     """Probe many ports on one host concurrently — returns full Port objects.
 
-    Phase 57: state-aware (matches sync ports.scan_ports). The legacy
-    list[int]-of-open-ports return type is gone; callers needing just
-    open numbers can do `[p.number for p in result if p.state == 'open']`.
+    Phase 57: state-aware (matches sync ports.scan_ports). Ports that could
+    not be measured because the local machine ran out of sockets are kept
+    as state "unknown" and reported via a notice — never dropped. `sem`
+    lets async_scan_many share one in-flight cap across all hosts.
     """
     if not ports:
         return []
-    sem = asyncio.Semaphore(concurrency)
+    if token is None:
+        token = current_shutdown_token()
+    sem = sem or asyncio.Semaphore(max(1, concurrency))
 
-    async def probe_one(p: int) -> Port:
+    async def probe_one(p: int) -> Optional[Port]:
         async with sem:
-            return await async_probe_port(ip, p, timeout=timeout)
+            if token is not None and token.is_set():
+                return None              # shutdown: don't start new probes
+            return await _async_probe_one(ip, p, timeout, token)
 
-    results = await asyncio.gather(*(probe_one(p) for p in ports))
-    out: list[Port] = []
-    for r in results:
-        if r.state == "open":
-            out.append(r)
-        elif r.state == "closed" and include_closed:
-            out.append(r)
-        elif r.state == "filtered" and include_filtered:
-            out.append(r)
+    results = [r for r in await asyncio.gather(*(probe_one(p) for p in ports))
+               if r is not None]
+    if token is not None and token.is_set():
+        report_interrupted(ip, len(results), len(ports))
+    report_unmeasured(ip, results)
+    out = filter_ports_by_state(results, include_closed=include_closed,
+                                include_filtered=include_filtered,
+                                include_unknown=False)
     return sorted(out, key=lambda p: p.number)
 
 
@@ -149,7 +133,17 @@ async def _async_passive_read(ip: str, port: int,
 
 async def _async_http_probe(ip: str, port: int, *, tls: bool,
                               timeout: float = 1.5) -> Optional[bytes]:
-    """Async HTTP HEAD probe — returns raw response bytes."""
+    """Async HTTP GET probe — returns raw response bytes."""
+    _ok, data = await _async_http_probe_detail(ip, port, tls=tls,
+                                               timeout=timeout)
+    return data
+
+
+async def _async_http_probe_detail(ip: str, port: int, *, tls: bool,
+                                   timeout: float = 1.5
+                                   ) -> tuple[bool, Optional[bytes]]:
+    """(connected/handshake_ok, response_bytes). For tls=True, the first
+    element tells "speaks TLS but sent nothing" apart from "no TLS"."""
     if tls:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -160,8 +154,8 @@ async def _async_http_probe(ip: str, port: int, *, tls: bool,
         fut = asyncio.open_connection(ip, port, ssl=ctx,
                                        server_hostname=ip if ctx else None)
         reader, writer = await asyncio.wait_for(fut, timeout=timeout)
-    except (asyncio.TimeoutError, OSError, ssl.SSLError):
-        return None
+    except (asyncio.TimeoutError, OSError, ssl.SSLError, ValueError):
+        return (False, None)
     try:
         req = (f"GET / HTTP/1.0\r\nHost: {ip}\r\n"
                f"User-Agent: {USER_AGENT}\r\n"
@@ -177,7 +171,7 @@ async def _async_http_probe(ip: str, port: int, *, tls: bool,
             await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
         except Exception:
             pass
-    return data or None
+    return (True, data or None)
 
 
 async def async_grab_banner_full(ip: str, port: int,
@@ -201,20 +195,34 @@ async def async_grab_banner_full(ip: str, port: int,
         svc, prod, ver = _identify_protocol(data)
         return (_clean_text(data), svc, prod, ver, probes)
 
-    # Step 2: cascade by port hint (just for ORDERING)
+    # Step 2: cascade by port hint (just for ORDERING) — same logic as the
+    # sync banners.grab_banner_full: a plaintext probe that hits a TLS
+    # listener falls through to HTTPS, and HTTP-over-TLS is service "https".
     if is_tls(port):
         cascade = ["https-get", "http-get", "crlf-kick"]
-    elif is_http_like(port):
-        cascade = ["http-get", "https-get", "crlf-kick"]
     else:
         cascade = ["http-get", "https-get", "crlf-kick"]
 
+    tls_rejected = False
     for probe_name in cascade:
         probes.append(probe_name)
         if probe_name == "http-get":
             data = await _async_http_probe(ip, port, tls=False, timeout=timeout)
+            if looks_like_tls_rejection(data):
+                tls_rejected = True
+                continue
         elif probe_name == "https-get":
-            data = await _async_http_probe(ip, port, tls=True, timeout=timeout)
+            ok, data = await _async_http_probe_detail(ip, port, tls=True,
+                                                      timeout=timeout)
+            if ok and data:
+                svc, prod, ver = _identify_protocol(data)
+                if svc == "http":
+                    svc = "https"
+                return (_clean_text(data), svc or "tls", prod, ver, probes)
+            if ok:
+                return ("TLS handshake succeeded (no application data)",
+                        "tls", None, None, probes)
+            continue
         elif probe_name == "crlf-kick":
             # Reuse passive_read with a tiny send — async event loop makes
             # this minimal extra work.
@@ -238,6 +246,9 @@ async def async_grab_banner_full(ip: str, port: int,
             svc, prod, ver = _identify_protocol(data)
             return (_clean_text(data), svc, prod, ver, probes)
 
+    if tls_rejected:
+        return ("TLS listener (rejected plaintext; handshake failed)",
+                "tls", None, None, probes)
     return (None, None, None, None, probes)
 
 
@@ -253,16 +264,31 @@ async def async_grab_all_banners(ip: str, ports: list[int],
                                    concurrency: int = 64
                                    ) -> dict[int, str]:
     """Grab banners for many ports on one host concurrently."""
+    full = await async_grab_all_banners_full(ip, ports, timeout=timeout,
+                                             concurrency=concurrency)
+    return {p: r[0] for p, r in full.items() if r[0]}
+
+
+async def async_grab_all_banners_full(ip: str, ports: list[int],
+                                      timeout: float = 1.0,
+                                      concurrency: int = 64
+                                      ) -> dict[int, tuple]:
+    """Like async_grab_all_banners but keeps (banner, service, product,
+    version, probes) per port so content evidence isn't lost."""
     if not ports:
         return {}
-    sem = asyncio.Semaphore(concurrency)
+    sem = asyncio.Semaphore(max(1, concurrency))
 
-    async def one(p: int) -> tuple[int, Optional[str]]:
+    async def one(p: int) -> tuple[int, tuple]:
         async with sem:
-            return (p, await async_grab_banner(ip, p, timeout))
+            try:
+                return (p, await async_grab_banner_full(ip, p, timeout))
+            except Exception as e:  # noqa: BLE001 — one port must not kill the host
+                log.debug("async banner %s:%d failed: %s", ip, p, e)
+                return (p, (None, None, None, None, []))
 
     results = await asyncio.gather(*(one(p) for p in ports))
-    return {p: b for p, b in results if b}
+    return dict(results)
 
 
 # ── Full-host async pipeline (port scan + banner grab) ────────────────────
@@ -271,24 +297,45 @@ async def async_scan_host(ip: str, ports: list[int], *,
                             banner_timeout: float = 1.0,
                             port_concurrency: int = 2000,
                             banner_concurrency: int = 64,
-                            grab_banners: bool = True
+                            grab_banners: bool = True,
+                            port_sem: Optional[asyncio.Semaphore] = None,
+                            token=None,
                             ) -> tuple[list[Port], dict[int, str]]:
     """Run port scan and banner grab for one host async.
 
     Phase 57: returns full Port objects (not just numbers) so closed/filtered
-    info is preserved end-to-end.
+    info is preserved end-to-end. Banner evidence (service / product /
+    version / probes) is also stamped on the returned open Port objects;
+    the dict keeps the legacy {port: banner_text} shape.
     """
+    if token is None:
+        token = current_shutdown_token()
     probed = await async_scan_ports(
-        ip, ports, timeout=port_timeout, concurrency=port_concurrency
+        ip, ports, timeout=port_timeout, concurrency=port_concurrency,
+        sem=port_sem, token=token,
     )
     banners: dict[int, str] = {}
-    if grab_banners and probed:
-        open_nums = [p.number for p in probed if p.state == "open"]
-        if open_nums:
-            banners = await async_grab_all_banners(
-                ip, open_nums, timeout=banner_timeout,
+    if grab_banners and probed and not (token is not None and token.is_set()):
+        open_ports = {p.number: p for p in probed if p.state == "open"}
+        if open_ports:
+            full = await async_grab_all_banners_full(
+                ip, list(open_ports), timeout=banner_timeout,
                 concurrency=banner_concurrency
             )
+            for num, (text, svc, prod, ver, probes) in full.items():
+                port = open_ports[num]
+                if probes:
+                    port.probes_attempted = list(probes)
+                if text:
+                    banners[num] = text
+                    port.banner = text
+                if svc:
+                    port.service = svc
+                    port.iana_guess = False
+                if prod and not port.product_name:
+                    port.product_name = prod
+                if ver and not port.product_version:
+                    port.product_version = ver
     return (probed, banners)
 
 
@@ -298,26 +345,53 @@ async def async_scan_many(hosts: list[str], ports: list[int], *,
                             banner_timeout: float = 1.0,
                             host_concurrency: int = 32,
                             port_concurrency: int = 2000,
-                            grab_banners: bool = True
+                            grab_banners: bool = True,
+                            token=None,
                             ) -> dict[str, tuple[list[Port], dict[int, str]]]:
     """Scan many hosts in parallel using one shared event loop.
+
+    Stops early on a shutdown request: hosts not yet started are returned
+    with no ports, hosts in progress return the ports probed so far.
 
     With uvloop installed and host_concurrency=32, this does a /24 of
     27 live hosts × 65535 ports + banners in ~25-40 seconds on a fast LAN.
     """
-    host_sem = asyncio.Semaphore(host_concurrency)
+    host_sem = asyncio.Semaphore(max(1, host_concurrency))
+    # ONE in-flight cap shared by every host: host_concurrency x
+    # port_concurrency (64 x 2000) would otherwise ask for 128k sockets.
+    # ports.CONNECT_CAP (process-wide budget) bounds it further.
+    from .ports import CONNECT_CAP
+    port_sem = asyncio.Semaphore(
+        max(1, min(port_concurrency * max(1, host_concurrency), CONNECT_CAP)))
+
+    if token is None:
+        token = current_shutdown_token()
+    skipped: list[str] = []
 
     async def one(ip: str) -> tuple[str, tuple[list[Port], dict[int, str]]]:
         async with host_sem:
+            if token is not None and token.is_set():
+                skipped.append(ip)
+                return (ip, ([], {}))
             res = await async_scan_host(
                 ip, ports, port_timeout=port_timeout,
                 banner_timeout=banner_timeout,
                 port_concurrency=port_concurrency,
                 grab_banners=grab_banners,
+                port_sem=port_sem, token=token,
             )
         return (ip, res)
 
     results = await asyncio.gather(*(one(h) for h in hosts))
+    if skipped:
+        try:
+            from ..core.notices import add_notice
+            add_notice("port-scan",
+                       "async scan interrupted by a shutdown request; some "
+                       "hosts were not port-scanned at all",
+                       "warning", target=f"{len(skipped)} host(s)")
+        except Exception:  # noqa: BLE001
+            pass
     return dict(results)
 
 
@@ -331,4 +405,6 @@ def run_async_scan(hosts: list[str], ports: list[int],
     """
     if use_uvloop:
         install_uvloop()
+    # Fetch the CURRENT scan's shutdown token now (it is replaced per scan).
+    kwargs.setdefault("token", current_shutdown_token())
     return asyncio.run(async_scan_many(hosts, ports, **kwargs))

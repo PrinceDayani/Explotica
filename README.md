@@ -8,7 +8,7 @@ one tool. Built in Python with state-of-the-art async I/O.
 > permission to test is illegal in most jurisdictions. Read the
 > [Authorization Policy](#authorization-policy) before first use.
 
-[![Phase](https://img.shields.io/badge/phase-62-blue)](https://github.com/PrinceDayani/Explotica)
+[![Phase](https://img.shields.io/badge/phase-76-blue)](https://github.com/PrinceDayani/Explotica)
 [![License](https://img.shields.io/badge/license-personal-orange)](#license)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
@@ -100,7 +100,23 @@ pip install redis        # Redis (passive enrichment)
 | `--syn-scan` (raw sockets) | IDS detection; may be illegal without authorization |
 | `--container-scan` (Trivy) | Pulls image data from registries |
 
-**Use `--safe-mode` to disable all checks that can write/modify state.**
+**Use `--safe-mode` to allow only passive and benign active checks.** Every
+CLI option is classified PASSIVE / ACTIVE / INTRUSIVE
+(`explotica/safety_kit/safety.py`); safe-mode blocks every INTRUSIVE check —
+default creds, fuzzing, AS-REP, credentialed logins, nmap `vuln` scripts, ICS
+probes, CVE verification probes, SYN/evasion scans — even when a preset such
+as `--all-the-things` turned it on. Safe-mode is also available as a toggle in
+the TUI, the shell and the web dashboard.
+
+**Scope.** `--strict-scope` (default on) refuses to probe anything outside the
+target. An unparseable target is an error, never "scan everything"; domains
+named with `--ad-enum` / `--ad-dc` are added to the scope explicitly. Blocked
+probes are listed under *Notices* in every output.
+
+**Secrets.** Any credential option (`--ssh-creds`, `--winrm-creds`,
+`--ad-creds`, `--db-creds`, `--kube-token`, `--snmp-community`,
+`--web-login-creds`) accepts `env:NAME` to read the value from the
+environment instead of the command line, where every local user can see it.
 
 ## Quick examples
 
@@ -114,8 +130,11 @@ explotica 192.168.1.0/24 --vuln-scan --epss-kev --json scan.json
 # Deep scan with active version probes + nmap NSE
 explotica 192.168.1.0/24 --deep --use-nmap --use-searchsploit
 
-# Full-coverage everything (authorized use only)
+# Full-coverage everything (authorized use only — INTRUSIVE, see below)
 explotica 10.0.0.0/24 --full-coverage --json scan.json
+
+# Interrupted? Ctrl+C saves partial results; continue where it stopped
+explotica 10.0.0.0/24 --full-coverage --json scan.json --resume
 
 # Database-aware scan with credentials
 explotica 192.168.1.0/24 --db-fingerprint \
@@ -140,17 +159,25 @@ explotica --from-json scan.json --prioritize --report-html report.html
 explotica --help
 ```
 
-300+ flags grouped by phase. Use `--full-coverage` as a safe-by-default preset.
+~110 options grouped by phase. `--full-coverage` is a *maximum coverage*
+preset, not a safe one: it runs nmap `vuln` NSE scripts, ICS probes and CVE
+verification probes, and sends target data to NVD, Shodan and crt.sh. Combine
+it with `--safe-mode` to keep only the non-intrusive parts.
+
+Exit codes: `0` complete, `1` incomplete (a requested check failed — see the
+*Notices* section of the output/JSON), `2` usage error, `130` interrupted
+(partial results saved; `--resume` continues).
 
 ### Textual TUI
 
 ```bash
-explotica --tui scan.json
+explotica-tui              # start empty: Setup (S) a scan or open History (L)
+explotica-tui scan.json    # open an existing scan
 ```
 
 6-tab interactive view (Hosts/CVEs/Ports/Exploits/Compliance/Extra). Per-host
-action menu with concurrent process tracker. Edit action presets in
-`~/.config/explotica/actions.json`.
+action menu with a concurrent process tracker; running scans can be stopped.
+Edit action presets in `~/.config/explotica/actions.json`.
 
 ### REPL shell
 
@@ -158,15 +185,21 @@ action menu with concurrent process tracker. Edit action presets in
 explotica --shell
 ```
 
-38 commands. Auto-loads recent scans. Helpful for incident-response triage.
+Scan, load, query and report from a prompt; `help` lists every command and
+`scans` browses saved scans. Tab completion needs readline (built in on
+Linux/macOS; on Windows `pip install pyreadline3`).
 
 ### Web dashboard
 
 ```bash
-explotica --dashboard scan.json
+explotica-dashboard scan.json                       # serve an existing scan
+explotica 10.0.0.0/24 --json s.json --dashboard     # scan, then serve it
 ```
 
-FastAPI + Cytoscape network graph at `http://localhost:8765`.
+FastAPI + Cytoscape network graph at `http://127.0.0.1:8765`, plus a control
+panel that launches scans. It binds to loopback, checks the Host header (no
+DNS rebinding) and requires a per-server token on every action, so other web
+pages can't drive it. Requires `pip install explotica[dashboard]`.
 
 ### Wizard
 
@@ -202,10 +235,11 @@ For a /24 with full port range (`--ports all`), peak memory ~600 MB. Bump
 `ulimit -n` to 8192+ on Linux to avoid file-descriptor exhaustion under
 high concurrency (`--ultra` or `--turbo`).
 
-### Rate limiting
+### Speed and load
 
-Active checks honor a soft throttle. Per-target probe rate caps at
-~10 packets/sec by default. Override with `--rate-pps N` (use responsibly).
+There is no global packet-rate limiter. Control load with `--workers`,
+`--port-timeout` and `--banner-timeout`; the `--aggressive` / `--ultra` /
+`--turbo` presets only change values you didn't set explicitly.
 
 ### Cache
 
@@ -224,29 +258,40 @@ export EXPLOTICA_LOG_FILE=/var/log/explotica.log
 Use the daemon mode for continuous monitoring:
 
 ```bash
-explotica --daemon --target 192.168.1.0/24 --interval 6h \
+explotica-daemon --target 192.168.1.0/24 --interval 6h \
+  --scan-args="--ports top1000 --vuln-scan --epss-kev" \
   --slack-webhook "$SLACK_URL"
 ```
 
-Daemon stores history in SQLite (`~/.local/share/explotica/history.db`)
-and posts diff-alerts when new ports/services/CVEs appear.
+History lives in SQLite (`~/.cache/explotica/monitor.db`, override with
+`EXPLOTICA_CACHE_DIR`). Each cycle alerts on new open ports, new CVEs per
+host/port, closed ports and resolved CVEs; failed or interrupted scans are
+never diffed (they'd look like everything closed) and raise a failure alert
+instead. Undelivered alerts are retried on the next cycle. Active
+`--scan-args` need `--yes` on the daemon (it runs unattended).
 
 ## Plugins
 
-Explotica supports plugins via entry points. See
-[explotica/plugins.py](explotica/plugins.py).
+Probe plugins are installed packages exposing the `explotica.probes`
+entry point; run them with `--plugins`. See
+[explotica/runtime/plugins.py](explotica/runtime/plugins.py).
+
+```toml
+# my-plugin/pyproject.toml
+[project.entry-points."explotica.probes"]
+my_probe = "my_plugin.probes:MyProbe"
+```
 
 ```python
-# my_plugin/setup.py
-setup(
-    name="my-explotica-plugin",
-    entry_points={
-        "explotica.modules": [
-            "my_check = my_plugin.module:run",
-        ],
-    },
-)
+class MyProbe:
+    name = "my-probe"
+    ports = (8888,)
+    def probe(self, host, port, timeout=3.0):   # -> dict | None
+        ...
 ```
+
+Only distributions installed in site-packages are loaded — an entry point
+found elsewhere on `sys.path` (e.g. the current directory) is skipped.
 
 ## Limitations vs Nessus
 
@@ -276,7 +321,7 @@ This is a personal project but PRs are welcome. Please:
 
 ## License
 
-Personal-use project. See LICENSE.
+Personal-use project (see `license` in `pyproject.toml`).
 
 ## Disclaimer
 

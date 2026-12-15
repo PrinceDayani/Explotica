@@ -71,7 +71,7 @@ def _wait_draining(proc: subprocess.Popen, timeout: float) -> bool:
             return False
 
 
-def terminate_scan(proc: subprocess.Popen, grace_s: float = 10.0) -> None:
+def terminate_scan(proc: subprocess.Popen, grace_s: float = 20.0) -> None:
     """Ask a child scan to stop (graceful first, then kill). Never raises.
 
     Graceful = the child's shutdown handler cancels queued hosts and writes

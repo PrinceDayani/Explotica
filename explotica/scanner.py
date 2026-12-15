@@ -1140,7 +1140,7 @@ def run_scan(
     def _verify() -> None:
         from .vulns.verify_probes import verify_scan
         if progress:
-            progress("Verification probes (Heartbleed/MS17-010/Shellshock/BlueKeep/Log4Shell…)")
+            progress("Verification probes (Shellshock/BlueKeep/Log4Shell/ProxyShell/Apache)…")
         r = verify_scan(_scan_dict())
         if r:
             extra_findings["verified_cves"] = r

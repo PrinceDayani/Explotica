@@ -995,9 +995,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Use stateless raw-socket SYN scanning (masscan-class). "
                         "Requires root + scapy. Falls back to TCP connect on "
                         "unavailable.")
-    p.add_argument("--dashboard", metavar="PATH",
-                   help="After scanning, launch the web dashboard serving the "
-                        "given JSON (or the one just written). Requires fastapi.")
+    p.add_argument("--dashboard", metavar="PATH", nargs="?", const="",
+                   help="After scanning, launch the web dashboard. With no "
+                        "PATH it serves the JSON this run wrote (--json); put "
+                        "it after the target. Requires fastapi.")
     p.add_argument("--dashboard-port", type=_port_number, default=8765,
                    help="Dashboard listen port (default 8765)")
     # ── Phase 35: extra-finding modules ──────────────────────────────
@@ -1052,7 +1053,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Multi-signal OS fingerprinting (TTL + ports + banners + MAC vendor)")
     p.add_argument("--verify-cves", action="store_true",
                    help="Run hand-written verification probes for top CVEs "
-                        "(Heartbleed/MS17-010/Shellshock/BlueKeep/Log4Shell/ProxyShell/Apache)")
+                        "(Shellshock/BlueKeep/Log4Shell/ProxyShell/Apache path traversal). "
+                        "Heartbleed and MS17-010 are covered by --use-nmap.")
     p.add_argument("--ssh-creds", metavar="USER:PASSWORD",
                    help="Run credentialed SSH scan: inventory installed pkgs + "
                         "match against NVD. Format: user:pass (or user with --ssh-key)")

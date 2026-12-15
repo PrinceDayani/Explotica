@@ -13,7 +13,6 @@ Output: best-guess (os_family, os_version, confidence_0_to_1, reasons).
 from __future__ import annotations
 
 import re
-from typing import Optional
 
 
 # ── Port-profile fingerprints ─────────────────────────────────────────────
@@ -166,6 +165,11 @@ def _score_port_profile(open_ports: set[int], profile: dict) -> float:
         return 0.0
     if denied & open_ports:
         return 0.0
+    # A profile with no required ports must still be supported by at least
+    # one of its preferred ports — otherwise a host with NO open ports would
+    # "match" macOS / Docker host / Cisco at 0.2-0.3 confidence.
+    if not req and not (pref & open_ports):
+        return 0.0
 
     # Score: how many preferred ports are present?
     if not pref:
@@ -202,12 +206,22 @@ def fingerprint(host: dict) -> dict:
     signals: list[tuple[str, str]] = []
     port_profile_scores: list[tuple[str, float]] = []
 
-    open_ports = {p["number"] for p in host.get("ports", [])}
-    banners = [p.get("banner") or "" for p in host.get("ports", [])]
+    # Only OPEN ports are evidence of what a host runs. Since Phase 56 the
+    # port list also carries closed/filtered (and UDP open|filtered) entries;
+    # counting those matched e.g. an SSH-only host to "Domain Controller".
+    open_entries = [p for p in host.get("ports", [])
+                    if (p.get("state") or "open") == "open"]
+    open_ports = {p["number"] for p in open_entries}
+    banners = [p.get("banner") or "" for p in open_entries]
 
-    # TTL signal
+    # TTL signal — recompute from the raw TTL when we have it (hints stored
+    # by older versions labelled every host "network device"), else fall
+    # back to the stored hint.
     ttl = host.get("ttl")
     os_hint = host.get("os_hint") or {}
+    if isinstance(ttl, int) and not isinstance(ttl, bool):
+        from .os_fingerprint import guess_os_from_ttl
+        os_hint = guess_os_from_ttl(ttl) or os_hint
     if os_hint.get("os_family"):
         signals.append(("ttl", os_hint["os_family"]))
 

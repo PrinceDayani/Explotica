@@ -44,13 +44,12 @@ _BUILTIN: dict[str, str] = {
     "002590": "Super Micro",
     "0c9d92": "ASUSTek", "30859a": "ASUSTek",
     # Synology  (your NAS at .200 is 24:5e:be)
-    "245ebe": "Synology", "001132": "Synology", "0011321a": "Synology",
-    "0c92": "Synology",
+    "245ebe": "Synology", "001132": "Synology",
     # QNAP
-    "00089b": "QNAP", "245ebe": "Synology",
+    "00089b": "QNAP",
     # Microsoft (incl. Xbox, Surface)
     "0050f2": "Microsoft", "60f262": "Microsoft",
-    "001dd8": "Microsoft", "28184c": "Microsoft", "382c4a": "Microsoft",
+    "001dd8": "Microsoft", "28184c": "Microsoft",
     "7c1e52": "Microsoft", "98293f": "Microsoft", "c8348e": "Microsoft",
     # Intel  (NICs, NUCs, Wi-Fi cards)
     "0024d7": "Intel", "d83bbf": "Intel", "e4a471": "Intel",
@@ -77,7 +76,7 @@ _BUILTIN: dict[str, str] = {
     "3ca067": "Liteon", "c40bcb": "Liteon",
     "e02efe": "Liteon", "00269e": "Liteon",
     # Realtek  (cheap ethernet, IoT)  — your .125 is 00:e0:4c
-    "00e04c": "Realtek", "525400": "Realtek (QEMU)",
+    "00e04c": "Realtek",
     # Foscam / Hikvision / Dahua  (IP cams)
     "b80305": "Hikvision", "001249": "Hikvision",
     "4c11bf": "Dahua", "001bf0": "Dahua",
@@ -86,7 +85,7 @@ _BUILTIN: dict[str, str] = {
     "c4ddc4": "Espressif", "ecfabc": "Espressif",
     # Raspberry Pi
     "b827eb": "Raspberry Pi", "b8270e": "Raspberry Pi",
-    "dca632": "Raspberry Pi", "dca6": "Raspberry Pi",
+    "dca632": "Raspberry Pi",
     "e45f01": "Raspberry Pi", "d83add": "Raspberry Pi",
     "2cf7f1": "Raspberry Pi",
     # Xiaomi / Mi (router, IoT)

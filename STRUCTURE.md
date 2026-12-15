@@ -58,18 +58,35 @@ allowed to import from *every* sub-package.
 
 ## Backward compatibility
 
-The top-level `explotica/__init__.py` re-exports every moved module so
-external user scripts keep working:
+`explotica/__init__.py` maps every old flat module name to its new location
+**lazily** — nothing is imported until used, and sub-package names are never
+shadowed (`explotica.discovery` is always the package):
 
 ```python
 # Old code still works:
-from explotica.ports import scan_ports    # resolves via shim
+from explotica.ports import scan_ports    # → explotica.discovery.ports
+import explotica; explotica.osint         # → explotica.enrich.osint
 from explotica.scanner import run_scan    # unchanged
 
 # Equivalent new (preferred):
 from explotica.discovery.ports import scan_ports
 from explotica.core import Port           # via __all__ in core/__init__.py
 ```
+
+## Shared building blocks in `core/`
+
+| Module | Use it for |
+|---|---|
+| `core/stdio.py` | `ensure_utf8_stdio()` first thing in every entry point; `child_env()` for spawned scans (Windows pipes are cp1252 otherwise) |
+| `core/childproc.py` | `spawn_scan()` / `terminate_scan()` / `run_scan_blocking()` — the only way UIs/daemon launch child scans (UTF-8 env, closed stdin, own process group, pipe draining) |
+| `core/notices.py` | `add_notice()` whenever a requested check fails or is skipped — becomes `ScanResult.notices` and a non-zero exit |
+| `core/hostkey.py` | `ip_sort_key()` / `host_sort_key()` — never sort IPs by splitting on "." |
+| `core/port_lists.py` | named port sets (`top1000`) |
+
+Every new CLI option must be classified in `safety_kit/safety.py`
+(`PASSIVE_CHECKS` / `ACTIVE_CHECKS` / `INTRUSIVE_CHECKS` / `CONFIG_OPTIONS`);
+`tests/test_orchestrator.py` fails until it is, so new modules can't bypass
+the authorization gate or `--safe-mode`.
 
 ## Public API per sub-package
 

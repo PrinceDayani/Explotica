@@ -28,14 +28,22 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import functools
+import ipaddress
 import logging
+import os
 import socket
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Optional
 
 from ..core.models import Port
 
 log = logging.getLogger(__name__)
+
+_IS_WINDOWS = sys.platform == "win32"
 
 
 # ── Port preset lists ─────────────────────────────────────────────────────
@@ -146,57 +154,276 @@ IANA_SERVICE_HINTS = {
 
 
 # ── State classification from errno ───────────────────────────────────────
-def _errno_to_state(err: int) -> tuple[str, str]:
+# Prefix of state_reason for probes that never reached the network because
+# THIS machine ran out of sockets / ephemeral ports / buffers. Those ports
+# are neither open nor closed — they were not measured.
+RESOURCE_REASON_PREFIX = "resource-exhausted"
+
+_RESOURCE_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "EMFILE", None), getattr(errno, "ENFILE", None),
+        getattr(errno, "ENOBUFS", None), getattr(errno, "ENOMEM", None),
+        getattr(errno, "EADDRINUSE", None), getattr(errno, "EADDRNOTAVAIL", None),
+    ) if e is not None
+)
+# Windows socket / Win32 codes (exception.winerror, or connect_ex() results)
+_WIN_REFUSED = frozenset({10061, 1225})       # WSAECONNREFUSED, ERROR_CONNECTION_REFUSED
+_WIN_TIMEOUT = frozenset({10060, 121})        # WSAETIMEDOUT, ERROR_SEM_TIMEOUT
+_WIN_HOST_UNREACH = frozenset({10065, 1232})  # WSAEHOSTUNREACH, ERROR_HOST_UNREACHABLE
+_WIN_NET_UNREACH = frozenset({10051, 1231})   # WSAENETUNREACH, ERROR_NETWORK_UNREACHABLE
+_WIN_RESET = frozenset({10054, 64})           # WSAECONNRESET, ERROR_NETNAME_DELETED
+_WIN_RESOURCE = frozenset({
+    10024,  # WSAEMFILE
+    10055,  # WSAENOBUFS
+    10048,  # WSAEADDRINUSE  (ephemeral port exhaustion on bind)
+    10049,  # WSAEADDRNOTAVAIL
+    1450,   # ERROR_NO_SYSTEM_RESOURCES
+    8,      # ERROR_NOT_ENOUGH_MEMORY
+    14,     # ERROR_OUTOFMEMORY
+})
+
+
+def is_resource_failure(reason: Optional[str]) -> bool:
+    """True when a probe's state_reason says it was never really sent."""
+    return bool(reason) and reason.startswith(RESOURCE_REASON_PREFIX)
+
+
+def _errno_name(err: int) -> str:
+    return errno.errorcode.get(err, str(err))
+
+
+def _errno_to_state(err: Optional[int]) -> tuple[str, str]:
     """Map socket errno (or 0 = open) to (state, human-reason) pair.
 
     The big practical distinction is between:
       - ECONNREFUSED → RST received → port is CLOSED (host alive, no service)
       - ETIMEDOUT / EHOSTUNREACH / ENETUNREACH → silent drop → FILTERED
       - 0 → connected → OPEN
+      - local resource exhaustion (EMFILE / ENOBUFS / EADDRINUSE …) →
+        UNKNOWN with a "resource-exhausted" reason (caller retries)
       - Anything else (EACCES, EAFNOSUPPORT, etc.) → UNKNOWN error state
 
+    `None` (an OSError without an errno) is UNKNOWN — never "open".
     Knowing closed-vs-filtered is the same signal nmap uses to map firewalls.
     """
+    if err is None:
+        return ("unknown", "socket error without errno")
     if err == 0:
         return ("open", "tcp-connect succeeded")
-    if err in (errno.ECONNREFUSED,):
+    if err == errno.ECONNREFUSED or err in _WIN_REFUSED:
         return ("closed", "RST received")
-    if err in (errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK):
+    if err in (errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK) \
+            or err in _WIN_TIMEOUT:
         return ("filtered", "connect timeout")
-    if err in (errno.EHOSTUNREACH,):
+    if err == errno.EHOSTUNREACH or err in _WIN_HOST_UNREACH:
         return ("filtered", "ICMP host-unreachable")
-    if err in (errno.ENETUNREACH,):
+    if err == errno.ENETUNREACH or err in _WIN_NET_UNREACH:
         return ("filtered", "ICMP net-unreachable")
-    if err in (errno.EHOSTDOWN,) if hasattr(errno, "EHOSTDOWN") else ():
+    if hasattr(errno, "EHOSTDOWN") and err == errno.EHOSTDOWN:
         return ("filtered", "host-down")
-    if err in (errno.ECONNRESET,):
+    if err == errno.ECONNRESET or err in _WIN_RESET:
         return ("closed", "connection-reset")
+    if err in _RESOURCE_ERRNOS or (_IS_WINDOWS and err in _WIN_RESOURCE):
+        return ("unknown", f"{RESOURCE_REASON_PREFIX}: {_errno_name(err)}")
     # Anything else — administratively prohibited, address-family-not-supported,
-    # too-many-files, etc.
+    # permission denied, etc.
     return ("unknown", f"errno={err}")
 
 
+def classify_oserror(exc: BaseException) -> tuple[str, str]:
+    """(state, reason) for an exception raised by socket()/connect()."""
+    if isinstance(exc, ConnectionRefusedError):
+        return ("closed", "RST received")
+    if isinstance(exc, TimeoutError):          # also socket.timeout
+        return ("filtered", "connect timeout")
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        if winerror in _WIN_RESOURCE:
+            return ("unknown", f"{RESOURCE_REASON_PREFIX}: winerror {winerror}")
+        state, reason = _errno_to_state(winerror)
+        if state != "unknown":
+            return (state, reason)
+    if not isinstance(exc, OSError):
+        return ("unknown", f"error: {type(exc).__name__}")
+    return _errno_to_state(exc.errno)
+
+
+# ── Platform socket tuning (Windows closed-port detection) ────────────────
+# Windows answers a RST to its SYN by RE-SENDING the SYN (≈0.5 s apart, two
+# more times) and reports WSAECONNREFUSED only after ~2 s. With the default
+# 0.4 s probe timeout every closed port therefore looked "filtered".
+# TCP_NOSYNRETRIES (ws2ipdef.h, value 9) turns off SYN retransmission for
+# this socket, so a RST surfaces as "refused" immediately. Below
+# _FAST_RST_MAX_TIMEOUT no SYN retransmission could happen inside the probe
+# window anyway (Windows' initial SYN RTO is >= 1 s), so nothing is lost.
+_WIN_TCP_NOSYNRETRIES = getattr(socket, "TCP_NOSYNRETRIES", 9)
+_FAST_RST_MAX_TIMEOUT = 2.5
+_nosynretries_ok: Optional[bool] = None
+
+
+def _tune_probe_socket(sock: socket.socket, timeout: float) -> None:
+    global _nosynretries_ok
+    if (not _IS_WINDOWS or _nosynretries_ok is False
+            or timeout >= _FAST_RST_MAX_TIMEOUT):
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, _WIN_TCP_NOSYNRETRIES, 1)
+        _nosynretries_ok = True
+    except OSError as e:
+        _nosynretries_ok = False
+        log.warning("TCP_NOSYNRETRIES unsupported (%s): closed ports may be "
+                    "reported as filtered at timeouts < 2.5 s", e)
+        _notice("port-scan",
+                "Windows TCP_NOSYNRETRIES is unavailable on this build: "
+                "closed TCP ports may be reported as 'filtered' at short "
+                "--port-timeout values (use >= 2.5 s for accurate "
+                "closed/filtered separation)", "warning")
+
+
+def _notice(source: str, message: str, level: str = "warning",
+            target: Optional[str] = None) -> None:
+    try:
+        from ..core.notices import add_notice
+        add_notice(source, message, level, target=target)
+    except Exception:  # noqa: BLE001 — reporting must never break a scan
+        log.debug("could not record notice: %s", message)
+
+
+# ── Address handling (IPv4 / IPv6 / hostname) ─────────────────────────────
+@functools.lru_cache(maxsize=4096)
+def _resolve_stream(host: str) -> tuple[int, str]:
+    """(family, address) for a non-literal host. Raises OSError on failure."""
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"no address for {host}")
+    # Prefer IPv4 for dual-stack names (matches discovery.expand_targets)
+    infos.sort(key=lambda i: 0 if i[0] == socket.AF_INET else 1)
+    return infos[0][0], infos[0][4][0]
+
+
+def _sockaddr(ip: str, port: int) -> tuple[int, tuple]:
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+        if addr.version == 6:
+            return socket.AF_INET6, (ip, port, 0, 0)
+        return socket.AF_INET, (ip, port)
+    except ValueError:
+        family, address = _resolve_stream(ip)
+        if family == socket.AF_INET6:
+            return family, (address, port, 0, 0)
+        return family, (address, port)
+
+
+# ── Process-wide connect budget (socket-exhaustion guard) ─────────────────
+# Per-call concurrency multiplies across hosts (the threaded pipeline runs
+# one scan_ports() per host; aio runs 32-64 hosts x 1000-2000 ports in one
+# loop). On Windows that blew through the ~16k ephemeral ports and every
+# overflow became an "unknown" that was silently dropped. One budget caps
+# the number of in-flight connects for the whole process.
+def _default_connect_cap() -> int:
+    env = os.environ.get("EXPLOTICA_MAX_SOCKETS")
+    if env:
+        try:
+            return max(16, int(env))
+        except ValueError:
+            pass
+    if _IS_WINDOWS:
+        return 2048
+    try:
+        import resource
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft in (resource.RLIM_INFINITY, -1) or soft <= 0:
+            soft = 65536
+        return max(64, min(8192, int(soft) - 256))
+    except Exception:  # noqa: BLE001
+        return 1024
+
+
+CONNECT_CAP = _default_connect_cap()
+_connect_budget = threading.BoundedSemaphore(CONNECT_CAP)
+# Back-off schedule for probes that hit local resource exhaustion
+_RESOURCE_RETRY_DELAYS = (0.05, 0.25, 1.0)
+
+
+def current_shutdown_token():
+    """The CURRENT scan's shutdown token (shutdown.reset() replaces the
+    object per scan, so callers must fetch it at the start of each scan
+    call — never cache it at import time). None if unavailable."""
+    try:
+        from ..safety_kit.shutdown import get_token
+        return get_token()
+    except Exception:  # noqa: BLE001 — cancellation support is best-effort
+        return None
+
+
+def _cancelled(token) -> bool:
+    return token is not None and token.is_set()
+
+
+def report_interrupted(ip: str, probed: int, total: int,
+                       kind: str = "TCP") -> None:
+    """Notice for a port sweep stopped early by a shutdown request."""
+    if probed >= total:
+        return
+    log.warning("%s: %s port scan interrupted after %d/%d ports",
+                ip, kind, probed, total)
+    _notice("port-scan",
+            f"{kind} port scan interrupted by a shutdown request; only part of "
+            "the requested ports were probed — unlisted ports were NOT tested",
+            "warning", target=f"{ip} ({probed}/{total} ports)")
+
+
+async def _acquire_connect_slot() -> None:
+    delay = 0.001
+    while not _connect_budget.acquire(blocking=False):
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 0.02)
+
+
 # ── Synchronous probe (kept for compatibility / small port sets) ─────────
+def _probe_tcp_once(ip: str, port: int, timeout: float) -> tuple[str, str]:
+    try:
+        family, sockaddr = _sockaddr(ip, port)
+    except (OSError, UnicodeError, ValueError) as e:
+        return ("unknown", f"address resolution failed: {e}")
+    _connect_budget.acquire()
+    try:
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as e:
+            return classify_oserror(e)
+        try:
+            _tune_probe_socket(sock, timeout)
+            sock.settimeout(timeout)
+            err = sock.connect_ex(sockaddr)
+        except TimeoutError:
+            err = errno.ETIMEDOUT
+        except OSError as e:
+            return classify_oserror(e)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    finally:
+        _connect_budget.release()
+    return _errno_to_state(err)
+
+
 def probe_tcp(ip: str, port: int, timeout: float = 0.8) -> Port:
     """One TCP-connect probe. ALWAYS returns a Port — never None.
 
-    The caller decides whether to keep closed/filtered entries.
+    The caller decides whether to keep closed/filtered entries. Probes that
+    fail because the local machine ran out of sockets are retried with
+    back-off; if they still fail the Port is state "unknown" with a
+    "resource-exhausted" reason (never misreported as open/closed).
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    err = 0
-    try:
-        err = sock.connect_ex((ip, port))
-    except (socket.timeout,):
-        err = errno.ETIMEDOUT
-    except OSError as e:
-        err = e.errno or errno.EIO
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-    state, reason = _errno_to_state(err)
+    state, reason = _probe_tcp_once(ip, port, timeout)
+    for delay in _RESOURCE_RETRY_DELAYS:
+        if not is_resource_failure(reason):
+            break
+        time.sleep(delay)
+        state, reason = _probe_tcp_once(ip, port, timeout)
     if state == "filtered" and reason == "connect timeout":
         reason = f"timeout {timeout}s"
     return Port(number=port, protocol="tcp",
@@ -204,87 +431,137 @@ def probe_tcp(ip: str, port: int, timeout: float = 0.8) -> Port:
 
 
 # ── Async probe (the hot path for large port sets) ────────────────────────
-async def _async_probe_one(ip: str, port: int,
-                            timeout: float) -> Port:
-    """One async TCP-connect probe. ALWAYS returns a Port."""
+async def _async_connect_once(ip: str, port: int,
+                               timeout: float) -> tuple[str, str]:
     try:
-        fut = asyncio.open_connection(ip, port)
-        reader, writer = await asyncio.wait_for(fut, timeout=timeout)
-        # Connected — port is open. Close politely.
+        family, sockaddr = _sockaddr(ip, port)
+    except (OSError, UnicodeError, ValueError) as e:
+        return ("unknown", f"address resolution failed: {e}")
+    await _acquire_connect_slot()
+    sock: Optional[socket.socket] = None
+    try:
         try:
-            writer.close()
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setblocking(False)
+            _tune_probe_socket(sock, timeout)
+        except OSError as e:
+            return classify_oserror(e)
+        loop = asyncio.get_running_loop()
+        try:
+            await asyncio.wait_for(loop.sock_connect(sock, sockaddr),
+                                   timeout=timeout)
+            return ("open", "tcp-connect succeeded")
+        except asyncio.TimeoutError:
+            return ("filtered", f"timeout {timeout}s")
+        except OSError as e:
+            state, reason = classify_oserror(e)
+            if state == "filtered" and reason == "connect timeout":
+                reason = f"timeout {timeout}s"
+            return (state, reason)
+    finally:
+        if sock is not None:
             try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
-            except (asyncio.TimeoutError, Exception):
+                sock.close()
+            except OSError:
                 pass
-        except Exception:
-            pass
-        return Port(number=port, protocol="tcp",
-                    state="open", state_reason="tcp-connect succeeded")
-    except asyncio.TimeoutError:
-        return Port(number=port, protocol="tcp",
-                    state="filtered", state_reason=f"timeout {timeout}s")
-    except ConnectionRefusedError:
-        return Port(number=port, protocol="tcp",
-                    state="closed", state_reason="RST received")
-    except OSError as e:
-        err = e.errno or 0
-        state, reason = _errno_to_state(err)
-        return Port(number=port, protocol="tcp",
-                    state=state, state_reason=reason)
+        _connect_budget.release()
+
+
+async def _async_probe_one(ip: str, port: int,
+                            timeout: float, token=None) -> Port:
+    """One async TCP-connect probe. ALWAYS returns a Port."""
+    state, reason = await _async_connect_once(ip, port, timeout)
+    for delay in _RESOURCE_RETRY_DELAYS:
+        if not is_resource_failure(reason) or _cancelled(token):
+            break
+        await asyncio.sleep(delay)
+        state, reason = await _async_connect_once(ip, port, timeout)
+    return Port(number=port, protocol="tcp", state=state, state_reason=reason)
 
 
 async def _async_scan_all(ip: str, ports: list[int], *,
                            timeout: float,
                            concurrency: int,
-                           progress=None) -> list[Port]:
+                           progress=None, token=None) -> list[Port]:
     """Probe every port in `ports` with bounded concurrency. Returns a Port
-    for every probe — open AND closed AND filtered AND unknown."""
-    sem = asyncio.Semaphore(concurrency)
+    for every probe — open AND closed AND filtered AND unknown.
+
+    When the shutdown `token` is set, probes that have not started yet are
+    skipped (in-flight ones finish within `timeout`) and only the ports
+    actually probed are returned.
+    """
+    sem = asyncio.Semaphore(max(1, min(concurrency, CONNECT_CAP)))
     done_count = [0]
     total = len(ports)
 
-    async def probe(p: int) -> Port:
+    async def probe(p: int) -> Optional[Port]:
         async with sem:
-            r = await _async_probe_one(ip, p, timeout)
+            if _cancelled(token):
+                return None
+            r = await _async_probe_one(ip, p, timeout, token)
             done_count[0] += 1
             if progress and done_count[0] % 5000 == 0:
                 progress(f"scan {ip}: {done_count[0]}/{total} ports")
             return r
 
     results = await asyncio.gather(*(probe(p) for p in ports))
-    return sorted(results, key=lambda r: r.number)
+    return sorted((r for r in results if r is not None),
+                  key=lambda r: r.number)
 
 
 def _run_async_scan(ip: str, ports: list[int],
                      timeout: float, concurrency: int,
-                     progress=None) -> list[Port]:
+                     progress=None, token=None) -> list[Port]:
     """Run the async scan, creating an event loop if one isn't already running."""
     try:
+        asyncio.get_running_loop()
+    except RuntimeError:
         return asyncio.run(_async_scan_all(ip, ports, timeout=timeout,
                                             concurrency=concurrency,
-                                            progress=progress))
-    except RuntimeError:
-        # Called from inside an existing event loop — create one in a thread
-        import threading
-        result: list[Port] = []
-        exc: list[BaseException] = []
+                                            progress=progress, token=token))
+    # Called from inside an existing event loop — run in a helper thread
+    result: list[Port] = []
+    exc: list[BaseException] = []
 
-        def worker():
-            try:
-                result.extend(asyncio.run(_async_scan_all(
-                    ip, ports, timeout=timeout,
-                    concurrency=concurrency, progress=progress,
-                )))
-            except BaseException as e:
-                exc.append(e)
+    def worker():
+        try:
+            result.extend(asyncio.run(_async_scan_all(
+                ip, ports, timeout=timeout,
+                concurrency=concurrency, progress=progress, token=token,
+            )))
+        except BaseException as e:  # noqa: BLE001 — re-raised below
+            exc.append(e)
 
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        t.join()
-        if exc:
-            raise exc[0]
-        return result
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join()
+    if exc:
+        raise exc[0]
+    return result
+
+
+def report_unmeasured(ip: str, probed: list[Port]) -> int:
+    """Record a notice when probes could not be completed. Returns the count
+    of resource-exhausted probes (those are always kept in results)."""
+    exhausted = sum(1 for p in probed
+                    if p.state == "unknown" and is_resource_failure(p.state_reason))
+    other = sum(1 for p in probed
+                if p.state == "unknown" and not is_resource_failure(p.state_reason))
+    if exhausted:
+        log.error("%s: %d TCP probe(s) not completed — local socket "
+                  "exhaustion", ip, exhausted)
+        _notice("port-scan",
+                "TCP probes could not be completed (local socket / ephemeral-"
+                "port exhaustion, retried with back-off); those ports are "
+                "reported as state 'unknown', not closed — lower --workers or "
+                "scan fewer hosts at once and re-scan them",
+                "error", target=f"{ip} ({exhausted} ports)")
+    if other:
+        _notice("port-scan",
+                "some TCP probes failed with unclassified socket errors; "
+                "those ports are state 'unknown'",
+                "warning", target=f"{ip} ({other} ports)")
+    return exhausted
 
 
 # ── Public entry point ────────────────────────────────────────────────────
@@ -322,20 +599,58 @@ def scan_ports(ip: str, ports: Optional[list[int]] = None,
     #  - everything bigger → asyncio
     use_async = len(ports) > 200
 
+    workers = max(1, int(workers or 1))
+    # Fetched per call: shutdown.reset() swaps the token object per scan.
+    token = current_shutdown_token()
     if use_async:
         probed = _run_async_scan(ip, ports, timeout=timeout,
-                                  concurrency=workers, progress=progress)
+                                  concurrency=workers, progress=progress,
+                                  token=token)
     else:
-        probed = []
-        with ThreadPoolExecutor(max_workers=min(workers, 256)) as pool:
-            futs = {pool.submit(probe_tcp, ip, p, timeout): p for p in ports}
-            for f in as_completed(futs):
-                probed.append(f.result())
+        probed = _threaded_scan(ip, ports, timeout=timeout,
+                                workers=min(workers, 256), token=token)
         probed.sort(key=lambda r: r.number)
 
-    # Apply state filters AFTER probing. We do the work either way — caller
-    # picks what to surface in the JSON. Filtering at output time is right
-    # because someone running --include-filtered later can re-extract.
+    if _cancelled(token):
+        report_interrupted(ip, len(probed), len(ports))
+    report_unmeasured(ip, probed)
+    return filter_ports_by_state(probed, include_closed=include_closed,
+                                 include_filtered=include_filtered,
+                                 include_unknown=include_unknown)
+
+
+def _threaded_scan(ip: str, ports: list[int], *, timeout: float,
+                   workers: int, token=None) -> list[Port]:
+    """Thread-pool sweep that submits lazily, so a shutdown request stops
+    new probes immediately; returns the ports probed so far."""
+    probed: list[Port] = []
+    in_flight: set = set()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for p in ports:
+            if _cancelled(token):
+                break
+            in_flight.add(pool.submit(probe_tcp, ip, p, timeout))
+            if len(in_flight) >= workers * 2:
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                probed.extend(f.result() for f in done)
+        if _cancelled(token):
+            for f in in_flight:
+                f.cancel()
+        done, _ = wait(in_flight)
+        probed.extend(f.result() for f in done if not f.cancelled())
+    return probed
+
+
+def filter_ports_by_state(probed: list[Port], *, include_closed: bool = True,
+                          include_filtered: bool = True,
+                          include_unknown: bool = False) -> list[Port]:
+    """Apply state filters AFTER probing. We do the work either way — caller
+    picks what to surface in the JSON.
+
+    Ports that could not be measured because of local resource exhaustion
+    are ALWAYS kept (state "unknown"): dropping them would make a scan that
+    never probed a port indistinguishable from one that found it closed.
+    """
     out: list[Port] = []
     for p in probed:
         if p.state == "open":
@@ -344,7 +659,8 @@ def scan_ports(ip: str, ports: Optional[list[int]] = None,
             out.append(p)
         elif p.state == "filtered" and include_filtered:
             out.append(p)
-        elif p.state == "unknown" and include_unknown:
+        elif p.state == "unknown" and (
+                include_unknown or is_resource_failure(p.state_reason)):
             out.append(p)
     return out
 

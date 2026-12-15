@@ -18,108 +18,232 @@ log = logging.getLogger(__name__)
 
 
 # ── RDP NTLM disclosure (port 3389) ──────────────────────────────────────
+# MS-RDPBCGR 2.2.1.1.1 requestedProtocols / selectedProtocol flags
+PROTOCOL_RDP = 0x00          # standard RDP security (no TLS)
+PROTOCOL_SSL = 0x01          # TLS
+PROTOCOL_HYBRID = 0x02       # CredSSP (NLA)
+PROTOCOL_RDSTLS = 0x04
+PROTOCOL_HYBRID_EX = 0x08    # CredSSP + Early User Authorization
+
+RDP_NEG_FAILURE_CODES = {
+    1: "SSL_REQUIRED_BY_SERVER",
+    2: "SSL_NOT_ALLOWED_BY_SERVER",
+    3: "SSL_CERT_NOT_ON_SERVER",
+    4: "INCONSISTENT_FLAGS",
+    5: "HYBRID_REQUIRED_BY_SERVER",
+    6: "SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER",
+}
+
+
+def build_x224_connection_request(
+        requested_protocols: int = PROTOCOL_SSL | PROTOCOL_HYBRID) -> bytes:
+    """TPKT + X.224 Connection Request + RDP_NEG_REQ (lengths computed)."""
+    neg_req = struct.pack("<BBHI", 0x01, 0x00, 8, requested_protocols)
+    # X.224 CR: LI, CR-CDT (0xE0), DST-REF(2), SRC-REF(2), CLASS(1).
+    # LI counts the octets that follow it.
+    body = bytes([0xE0, 0, 0, 0, 0, 0]) + neg_req
+    x224 = bytes([len(body)]) + body
+    return struct.pack(">BBH", 3, 0, 4 + len(x224)) + x224
+
+
+def parse_x224_connection_confirm(resp: bytes) -> Optional[dict]:
+    """Parse the server's X.224 Connection Confirm (normally 19 bytes).
+
+    Returns {"neg_type": "response"|"failure"|"none", "selected_protocol",
+    "failure_code", "legacy_rdp"} or None if it isn't an RDP CC. A CC with
+    no RDP_NEG data comes from pre-Vista stacks (XP / Server 2003), which
+    only speak standard RDP security.
+    """
+    if len(resp) < 11 or resp[0] != 0x03:
+        return None
+    tpkt_len = struct.unpack(">H", resp[2:4])[0]
+    li = resp[4]
+    if (resp[5] & 0xF0) != 0xD0 or tpkt_len < 11:
+        return None
+    out: dict = {}
+    neg_end = 5 + li                      # end of the X.224 header
+    if li >= 14 and len(resp) >= 19 and neg_end >= 19:
+        neg_type = resp[11]
+        value = struct.unpack("<I", resp[15:19])[0]
+        if neg_type == 0x02:
+            out["neg_type"] = "response"
+            out["selected_protocol"] = value
+            out["neg_flags"] = resp[12]
+        elif neg_type == 0x03:
+            out["neg_type"] = "failure"
+            out["failure_code"] = value
+            out["failure"] = RDP_NEG_FAILURE_CODES.get(value, f"code {value}")
+        else:
+            out["neg_type"] = "none"
+    else:
+        out["neg_type"] = "none"
+        out["legacy_rdp"] = True
+        out["selected_protocol"] = PROTOCOL_RDP
+    return out
+
+
+def _der(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    elif n < 0x100:
+        length = bytes([0x81, n])
+    else:
+        length = bytes([0x82]) + n.to_bytes(2, "big")
+    return bytes([tag]) + length + content
+
+
+NTLM_NEGOTIATE = (
+    b"NTLMSSP\x00"
+    + struct.pack("<I", 1)                 # NEGOTIATE_MESSAGE
+    + struct.pack("<I", 0xE20882B7)        # flags (unicode, NTLM, ESS, version…)
+    + b"\x00" * 8                          # DomainNameFields (empty)
+    + b"\x00" * 8                          # WorkstationFields (empty)
+    + bytes([10, 0]) + struct.pack("<H", 19041) + b"\x00\x00\x00\x0f"  # version
+)
+
+
+def build_tsrequest_ntlm_negotiate(version: int = 2) -> bytes:
+    """CredSSP TSRequest {version, negoTokens=[{negoToken: NTLM NEGOTIATE}]}."""
+    nego_item = _der(0x30, _der(0xA0, _der(0x04, NTLM_NEGOTIATE)))
+    nego_data = _der(0x30, nego_item)
+    return _der(0x30, _der(0xA0, _der(0x02, bytes([version])))
+                + _der(0xA1, nego_data))
+
+
+def parse_ntlm_challenge(blob: bytes) -> dict:
+    """Extract target name, OS version and AV pairs from an NTLM CHALLENGE."""
+    result: dict = {}
+    off = blob.find(b"NTLMSSP\x00")
+    if off < 0:
+        return result
+    ntlm = blob[off:]
+    if len(ntlm) < 48 or struct.unpack("<I", ntlm[8:12])[0] != 2:
+        return result
+    tn_len = struct.unpack("<H", ntlm[12:14])[0]
+    tn_off = struct.unpack("<I", ntlm[16:20])[0]
+    flags = struct.unpack("<I", ntlm[20:24])[0]
+    ti_len = struct.unpack("<H", ntlm[40:42])[0]
+    ti_off = struct.unpack("<I", ntlm[44:48])[0]
+    if tn_len and tn_off + tn_len <= len(ntlm):
+        result["target_name"] = ntlm[tn_off:tn_off + tn_len].decode(
+            "utf-16-le", errors="replace")
+    # Version structure is present when NEGOTIATE_VERSION (0x02000000) is set
+    if flags & 0x02000000 and len(ntlm) >= 56:
+        major, minor = ntlm[48], ntlm[49]
+        build = struct.unpack("<H", ntlm[50:52])[0]
+        result["os_version"] = f"{major}.{minor} build {build}"
+    if ti_len and ti_off + ti_len <= len(ntlm):
+        av_data = ntlm[ti_off:ti_off + ti_len]
+        names = {1: "netbios_computer_name", 2: "netbios_domain_name",
+                 3: "dns_computer_name", 4: "dns_domain_name",
+                 5: "dns_tree_name"}
+        av_pairs: dict[str, str] = {}
+        i = 0
+        while i + 4 <= len(av_data):
+            av_id, av_len = struct.unpack("<HH", av_data[i:i + 4])
+            i += 4
+            if av_id == 0:
+                break
+            if av_id in names:
+                av_pairs[names[av_id]] = av_data[i:i + av_len].decode(
+                    "utf-16-le", errors="replace")
+            i += av_len
+        if av_pairs:
+            result["ntlm_av_pairs"] = av_pairs
+    return result
+
+
+def _rdp_negotiate(host: str, port: int, timeout: float,
+                   requested: int) -> tuple[Optional[socket.socket], Optional[dict]]:
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(build_x224_connection_request(requested))
+        resp = b""
+        while len(resp) < 4 or len(resp) < struct.unpack(">H", resp[2:4])[0]:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            resp += chunk
+            if len(resp) >= 4 and resp[0] != 0x03:
+                break
+    except (socket.timeout, OSError):
+        sock.close()
+        raise
+    return sock, parse_x224_connection_confirm(resp)
+
+
 def probe_rdp_ntlm(host: str, port: int = 3389,
                    timeout: float = 4.0) -> Optional[dict]:
-    """Send an X.224 CR + CredSSP TLS handshake -> server leaks NTLMSSP Type 2
-    message containing: NetBIOS computer/domain, DNS computer/domain/tree.
+    """X.224 CR offering TLS + CredSSP; if the server picks CredSSP, a
+    CredSSP NTLM NEGOTIATE inside TLS makes it answer with an NTLM
+    CHALLENGE that leaks NetBIOS/DNS computer + domain names and the OS
+    build.
 
     This is the single highest-ROI unauthenticated info disclosure on
-    Windows networks.
+    Windows networks. The old probe rejected the standard 19-byte
+    Connection Confirm (it required >= 20 bytes), offered TLS only, and
+    sent a malformed TSRequest — so it never produced NTLM data.
     """
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        x224 = bytes.fromhex("030000130ee000000000000100080001000000")
-        sock.sendall(x224)
-        resp = sock.recv(2048)
-        if not resp or len(resp) < 20:
-            sock.close()
-            return None
-        result: dict = {"raw_response_bytes": len(resp)}
-        if len(resp) > 19:
-            proto = resp[19]
-            result["selected_protocol"] = proto
-            result["credssp"] = bool(proto & 2)
-            result["tls"] = bool(proto & 1)
-
-        try:
-            ctx = ssl._create_unverified_context()
-            tls_sock = ctx.wrap_socket(sock, server_hostname=host)
-            ntlm_neg = bytes.fromhex(
-                "30370307a02430223020a103020101a21b04194e544c4d5353500001000000"
-                "b7820800000000000000000000000000000000000a00614a0000000f"
-            )
-            tls_sock.sendall(ntlm_neg)
-            tls_resp = tls_sock.recv(4096)
-            tls_sock.close()
-        except (ssl.SSLError, OSError) as e:
-            log.debug("RDP TLS step failed for %s: %s", host, e)
-            sock.close()
-            return result
-
-        if not tls_resp or b"NTLMSSP\x00" not in tls_resp:
-            return result
-
-        ntlm_offset = tls_resp.find(b"NTLMSSP\x00")
-        ntlm_data = tls_resp[ntlm_offset:]
-        if len(ntlm_data) < 56:
-            return result
-
-        try:
-            target_name_len = struct.unpack("<H", ntlm_data[12:14])[0]
-            target_name_off = struct.unpack("<I", ntlm_data[16:20])[0]
-            target_info_len = struct.unpack("<H", ntlm_data[40:42])[0]
-            target_info_off = struct.unpack("<I", ntlm_data[44:48])[0]
-        except struct.error:
-            return result
-
-        if target_name_off + target_name_len <= len(ntlm_data):
-            tn = ntlm_data[target_name_off:target_name_off + target_name_len]
-            try:
-                result["target_name"] = tn.decode("utf-16-le", errors="replace")
-            except Exception:
-                pass
-
-        if len(ntlm_data) >= 56:
-            try:
-                major = ntlm_data[48]
-                minor = ntlm_data[49]
-                build = struct.unpack("<H", ntlm_data[50:52])[0]
-                result["os_version"] = f"{major}.{minor} build {build}"
-            except Exception:
-                pass
-
-        if target_info_off + target_info_len <= len(ntlm_data):
-            av_data = ntlm_data[target_info_off:target_info_off + target_info_len]
-            av_pairs: dict[str, str] = {}
-            i = 0
-            av_type_names = {
-                1: "netbios_computer_name",
-                2: "netbios_domain_name",
-                3: "dns_computer_name",
-                4: "dns_domain_name",
-                5: "dns_tree_name",
-            }
-            while i + 4 <= len(av_data):
-                av_id, av_len = struct.unpack("<HH", av_data[i:i + 4])
-                i += 4
-                if av_id == 0:
-                    break
-                value_bytes = av_data[i:i + av_len]
-                i += av_len
-                if av_id in av_type_names:
-                    try:
-                        av_pairs[av_type_names[av_id]] = value_bytes.decode(
-                            "utf-16-le", errors="replace"
-                        )
-                    except Exception:
-                        pass
-            if av_pairs:
-                result["ntlm_av_pairs"] = av_pairs
-        return result
-    except (socket.timeout, OSError, struct.error) as e:
+        sock, cc = _rdp_negotiate(host, port, timeout,
+                                  PROTOCOL_SSL | PROTOCOL_HYBRID)
+    except (socket.timeout, OSError) as e:
         log.debug("RDP probe %s:%d failed: %s", host, port, e)
         return None
+    if cc is None:
+        sock.close()
+        return None
+    result: dict = {k: v for k, v in cc.items()}
+    proto = cc.get("selected_protocol")
+    if isinstance(proto, int):
+        result["tls"] = bool(proto & (PROTOCOL_SSL | PROTOCOL_HYBRID
+                                      | PROTOCOL_HYBRID_EX))
+        result["credssp"] = bool(proto & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX))
+    if cc.get("neg_type") == "failure":
+        result["nla_required"] = cc.get("failure_code") == 5
+    if not result.get("credssp"):
+        sock.close()
+        if cc.get("neg_type") == "response" and proto == PROTOCOL_SSL:
+            result["nla_required"] = False      # server accepted TLS-only
+        return result
+
+    tls_resp = b""
+    try:
+        ctx = ssl._create_unverified_context()
+        tls_sock = ctx.wrap_socket(sock, server_hostname=host)
+        try:
+            tls_sock.sendall(build_tsrequest_ntlm_negotiate())
+            while len(tls_resp) < 8192:
+                chunk = tls_sock.recv(4096)
+                if not chunk:
+                    break
+                tls_resp += chunk
+                if b"NTLMSSP\x00" in tls_resp and len(tls_resp) > 120:
+                    break
+        finally:
+            tls_sock.close()
+    except (ssl.SSLError, OSError) as e:
+        log.debug("RDP TLS/CredSSP step failed for %s: %s", host, e)
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if tls_resp:
+        result.update(parse_ntlm_challenge(tls_resp))
+
+    # Is NLA *required*? Offer TLS only: HYBRID_REQUIRED_BY_SERVER => yes.
+    try:
+        sock2, cc2 = _rdp_negotiate(host, port, timeout, PROTOCOL_SSL)
+        sock2.close()
+        if cc2 and cc2.get("neg_type") == "failure":
+            result["nla_required"] = cc2.get("failure_code") == 5
+        elif cc2 and cc2.get("neg_type") == "response":
+            result["nla_required"] = False
+    except (socket.timeout, OSError):
+        pass
+    return result
 
 
 # ── LDAP RootDSE (ports 389, 636) ────────────────────────────────────────
@@ -304,45 +428,29 @@ def probe_elasticsearch_indices(host: str, port: int = 9200,
 # ── MongoDB listDatabases ─────────────────────────────────────────────────
 def probe_mongodb_listdbs(host: str, port: int = 27017,
                           timeout: float = 4.0) -> Optional[dict]:
-    """OP_QUERY {listDatabases: 1} -> all DBs if no auth."""
+    """OP_MSG {listDatabases: 1, nameOnly: true} -> DB names if no auth.
+
+    Uses the shared wire client (correct BSON lengths, OP_MSG for MongoDB
+    3.6+ incl. 6.0+ where OP_QUERY commands no longer exist). auth_required
+    is True/False only on evidence (refused / succeeded), else None.
+    """
+    from .mongo_wire import fingerprint as mongo_fingerprint
     try:
-        bson = (
-            b"\x17\x00\x00\x00"
-            b"\x10listDatabases\x00"
-            b"\x01\x00\x00\x00"
-            b"\x00"
-        )
-        coll = b"admin.$cmd\x00"
-        body = struct.pack("<I", 0) + coll + struct.pack("<II", 0, 1) + bson
-        msg = struct.pack("<IIII", 16 + len(body), 1, 0, 2004) + body
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
-        sock.sendall(msg)
-        data = sock.recv(16384)
-        sock.close()
-    except (socket.timeout, OSError, struct.error):
+        info = mongo_fingerprint(host, port, timeout=timeout,
+                                 check_auth=True, list_names=True)
+    except Exception as e:  # noqa: BLE001
+        log.debug("MongoDB listDatabases %s:%d failed: %s", host, port, e)
         return None
-    if not data:
+    if not info:
         return None
-    dbs: list[str] = []
-    cur: list[int] = []
-    for b in data:
-        if 0x20 <= b < 0x7F and b not in (0x22, 0x5c):
-            cur.append(b)
-        else:
-            if 3 <= len(cur) <= 64:
-                s = bytes(cur).decode("ascii", errors="ignore")
-                if s.isidentifier() or "_" in s or s.startswith(("admin", "config", "local")):
-                    dbs.append(s)
-            cur = []
-    confirmed = any(d in ("admin", "config", "local") for d in dbs)
-    if not confirmed:
-        return None
-    return {
-        "responded": True,
-        "databases": sorted(set(dbs))[:50],
-        "auth_required": False,
-    }
+    out: dict = {"responded": True,
+                 "auth_required": info.get("auth_required"),
+                 "auth_evidence": info.get("auth_evidence")}
+    for key in ("version", "version_hint", "max_wire_version", "protocol",
+                "databases", "database_count", "replica_set"):
+        if info.get(key) is not None:
+            out[key] = info[key]
+    return out
 
 
 # ── Dispatch — port → list of (probe, default_port_kwargs) ────────────────

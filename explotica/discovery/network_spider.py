@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-import socket
 import subprocess
 from typing import Optional
 
@@ -113,7 +112,6 @@ def _snmpwalk_via_shell(host: str, community: str,
         val = parts[1].strip()
         # Extract destination IP from the OID suffix
         if ".ipRouteDest." in key or "ipRouteDest" in key:
-            dest_key = key.rsplit(".", 4)[-4:] if "." in key else []
             if val.startswith("IpAddress:"):
                 dest = val.split(":", 1)[1].strip()
                 routes_raw.setdefault(dest, {})["dest"] = dest
@@ -162,25 +160,107 @@ def _reachable(ip: str, timeout: float = 1.5) -> bool:
         return False
 
 
+# ── Scope (B1) ───────────────────────────────────────────────────────────
+def _spider_scope(seed_target: str, scope):
+    """Pick the authorization boundary for this spider run.
+
+    Order: an explicit `scope` argument (Scope or target string) → the
+    process-wide active scope (set by the CLI from --target) → the seed
+    target itself. Fails CLOSED: if nothing usable exists, no subnet is
+    authorized. Returns (Scope | None, source_label).
+    """
+    from ..safety_kit.safety import Scope, get_active_scope
+    if isinstance(scope, Scope):
+        return scope, "explicit"
+    if isinstance(scope, str) and scope.strip():
+        try:
+            return Scope.from_target(scope), "explicit"
+        except ValueError as e:
+            log.error("spider: invalid scope %r: %s", scope, e)
+            return None, "invalid"
+    active = get_active_scope()
+    if active is not None and not active.is_empty():
+        return active, "active"
+    try:
+        return Scope.from_target(seed_target), "seed"
+    except ValueError:
+        return None, "none"
+
+
+def _as_network(cidr: str):
+    try:
+        return ipaddress.ip_network(cidr, strict=False)
+    except ValueError:
+        return None
+
+
+def _network_in_scope(net, scope) -> bool:
+    """True only if EVERY address of `net` is inside the scope (a sweep
+    touches all of them). Non-strict scopes warn but allow."""
+    if scope is None:
+        return False
+    if scope.is_empty():
+        return True
+    if any(net.version == n.version and net.subnet_of(n)
+           for n in scope.networks):
+        return True
+    if not getattr(scope, "strict", True):
+        log.warning("spider: %s outside scope but allowed (non-strict)", net)
+        return True
+    return False
+
+
+def _host_in_scope(ip: str, scope) -> bool:
+    if scope is None:
+        return False
+    return scope.permits(ip)
+
+
+def _skip(cidr: str, why: str, skipped: list[str]) -> None:
+    if cidr not in skipped:
+        skipped.append(cidr)
+    log.info("spider: skipping %s (%s)", cidr, why)
+    try:
+        from ..core.notices import add_notice
+        add_notice("network-spider",
+                   "discovered subnet(s) NOT swept because they are outside "
+                   "the authorized scope — add them to --target/scope to "
+                   "include them", "info", target=cidr)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ── Spider orchestrator ──────────────────────────────────────────────────
 def spider(seed_target: str, *,
             max_depth: int = 2,
             communities: Optional[list[str]] = None,
             timeout: float = 4.0,
-            progress=None) -> dict:
+            progress=None,
+            scope=None) -> dict:
     """Recursively discover networks reachable from the seed target.
+
+    Every subnet is checked against the authorized scope BEFORE it is
+    swept or pinged, and every router before it is SNMP-walked (see
+    _spider_scope for where the scope comes from — with no declared scope
+    only the seed itself is authorized). Out-of-scope subnets learned from
+    routing tables are reported (edges + "skipped_out_of_scope") but never
+    touched.
 
     Returns a topology dict:
       {
-        "subnets": [list of CIDR strings discovered],
+        "subnets": [list of CIDR strings swept],
         "routers": [list of router IPs discovered],
         "edges": [(router_ip, subnet_cidr) pairs],
         "depth_reached": int,
+        "skipped_out_of_scope": [CIDRs not swept],
+        "scope_source": "explicit" | "active" | "seed" | ...,
       }
     """
     communities = communities or ["public", "private", "community"]
+    auth_scope, scope_source = _spider_scope(seed_target, scope)
     discovered_subnets: set[str] = set()
     discovered_routers: set[str] = set()
+    skipped: list[str] = []
     edges: list[tuple[str, str]] = []
     queue: list[tuple[str, int]] = [(seed_target, 0)]
     visited: set[str] = set()
@@ -191,6 +271,14 @@ def spider(seed_target: str, *,
         if current in visited or depth > max_depth:
             continue
         visited.add(current)
+
+        net_obj = _as_network(current)
+        allowed = (_network_in_scope(net_obj, auth_scope) if net_obj is not None
+                   else _host_in_scope(current, auth_scope))
+        if not allowed:
+            _skip(current, f"outside scope ({scope_source})", skipped)
+            continue
+
         max_depth_reached = max(max_depth_reached, depth)
         discovered_subnets.add(current)
 
@@ -206,8 +294,18 @@ def spider(seed_target: str, *,
         if not live_hosts:
             try:
                 ips = expand_targets(current)
+                if len(ips) > 256:
+                    try:
+                        from ..core.notices import add_notice
+                        add_notice("network-spider",
+                                   "ICMP sweep limited to the first 256 "
+                                   "addresses of large subnets", "info",
+                                   target=current)
+                    except Exception:  # noqa: BLE001
+                        pass
                 live_hosts = icmp_sweep(ips[:256], timeout=1.0)
-            except Exception:
+            except Exception as e:
+                log.warning("spider: sweep of %s failed: %s", current, e)
                 live_hosts = []
 
         if not live_hosts:
@@ -222,12 +320,14 @@ def spider(seed_target: str, *,
             gateway_candidates = []
 
         for h in live_hosts:
-            if h.ip in gateway_candidates:
+            if h.ip in gateway_candidates and _host_in_scope(h.ip, auth_scope):
                 discovered_routers.add(h.ip)
 
         # For each router, SNMP-walk for routes
         for router_ip in list(discovered_routers):
             if depth >= max_depth:
+                continue
+            if not _host_in_scope(router_ip, auth_scope):
                 continue
             for community in communities:
                 if progress:
@@ -262,6 +362,11 @@ def spider(seed_target: str, *,
                     if cidr in discovered_subnets:
                         continue
                     edges.append((router_ip, cidr))
+                    # Scope BEFORE any packet goes to the new subnet (the
+                    # reachability ping included).
+                    if not _network_in_scope(net, auth_scope):
+                        _skip(cidr, f"outside scope ({scope_source})", skipped)
+                        continue
                     if not _reachable_subnet(net):
                         log.debug("spider: %s not reachable, skipping", cidr)
                         continue
@@ -278,6 +383,8 @@ def spider(seed_target: str, *,
         "depth_reached": max_depth_reached,
         "subnet_count": len(discovered_subnets),
         "router_count": len(discovered_routers),
+        "skipped_out_of_scope": sorted(skipped),
+        "scope_source": scope_source,
     }
 
 

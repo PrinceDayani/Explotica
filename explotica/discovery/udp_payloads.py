@@ -51,21 +51,11 @@ def _ntp_monlist() -> bytes:
 
 # ── SNMP (161) — v2c GetRequest sysDescr.0 with community 'public' ────────────
 def _snmp_get_sysdescr(community: bytes = b"public") -> bytes:
-    request_id = b"\x02\x04\x13\x37\x13\x37"          # 4-byte request-id
-    error_status = b"\x02\x01\x00"
-    error_index = b"\x02\x01\x00"
-    var_bindings = (
-        b"\x30\x10"                                    # SEQUENCE len 16
-        b"\x30\x0e"                                    # SEQUENCE len 14
-        b"\x06\x08\x2b\x06\x01\x02\x01\x01\x01\x00"    # OID 1.3.6.1.2.1.1.1.0
-        b"\x05\x00"                                     # NULL
-    )
-    pdu_body = request_id + error_status + error_index + var_bindings
-    pdu = b"\xa0" + bytes([len(pdu_body)]) + pdu_body  # GetRequest
-    body = (b"\x02\x01\x01"                             # version v2c (1)
-            + b"\x04" + bytes([len(community)]) + community
-            + pdu)
-    return b"\x30" + bytes([len(body)]) + body
+    # Built by the shared BER encoder: the old hand-written bytes declared
+    # VarBindList=16 / VarBind=14 for 14 / 12 bytes of content, so strict
+    # agents dropped the request and SNMP exposure was under-reported.
+    from .udp_enrich import build_snmp_get
+    return build_snmp_get((1, 3, 6, 1, 2, 1, 1, 1, 0), community=community)
 
 
 # ── NetBIOS-NS (137) — node-status (NBSTAT) query for '*' ─────────────────────

@@ -20,10 +20,13 @@ from typing import Optional
 
 def guess_os_from_ttl(ttl: int) -> Optional[dict]:
     """Return {os_family, hops_estimate, initial_ttl} based on observed TTL."""
-    if ttl is None or ttl <= 0:
+    if ttl is None or ttl <= 0 or ttl > 255:
         return None
-    # Common initial TTLs in descending order
-    candidates = [255, 128, 64, 32]
+    # Common initial TTLs in ASCENDING order: the sender's initial TTL is the
+    # smallest common value >= the observed one (each router hop subtracts 1).
+    # Checking 255 first made every host "network device", since any TTL is
+    # <= 255.
+    candidates = [32, 64, 128, 255]
     for initial in candidates:
         if ttl <= initial:
             hops = initial - ttl

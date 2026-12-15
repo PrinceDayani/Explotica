@@ -30,7 +30,7 @@ import logging
 import os
 import random
 import time
-from typing import Iterable, Optional
+from typing import Iterable
 
 from ..core.models import Port
 from . import udp_payloads

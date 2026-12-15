@@ -16,12 +16,15 @@ Falls back to async TCP connect when raw sockets aren't available.
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import logging
 import os
 import random
+import struct
 import time
 from collections import defaultdict
-from typing import Iterable, Optional
+from typing import Iterable
 
 log = logging.getLogger(__name__)
 
@@ -76,38 +79,54 @@ def syn_scan(targets: Iterable[str], ports: list[int], *,
 
     open_ports: dict[str, set[int]] = defaultdict(set)
 
-    # Sniffer captures SYN-ACK (flags=0x12) and RST-ACK (flags=0x14) responses
-    bpf_filter = "tcp and (tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack))"
-    sniffer = AsyncSniffer(filter=bpf_filter, store=False, prn=lambda pkt: _on_reply(pkt, open_ports, set(ports)))
+    # Random source port + per-(target, port) keyed sequence numbers (the
+    # masscan "SYN cookie" trick): a reply only counts if it comes FROM a
+    # probed target, FROM a probed port, TO our source port, and ACKs the
+    # exact ISN we sent. Background traffic (other SYN-ACKs seen by the
+    # sniffer) can no longer mark ports open.
+    src_port = random.randint(20000, 60000)
+    secret = os.urandom(16)
+    matcher = _ReplyMatcher(targets, ports, src_port, secret)
+
+    # Sniffer captures SYN-ACK responses only
+    bpf_filter = ("tcp and (tcp[tcpflags] & (tcp-syn|tcp-ack) == "
+                  "(tcp-syn|tcp-ack)) and dst port %d" % src_port)
+    sniffer = AsyncSniffer(filter=bpf_filter, store=False,
+                           prn=lambda pkt: _on_reply(pkt, open_ports, matcher))
     sniffer.start()
 
-    # Random source ports help avoid being clobbered by ICMP-port-unreachable
-    # responses if the OS thinks the port is in use.
-    src_port_base = random.randint(20000, 60000)
-
     # Hard wall-clock cap. If we hit this, we stop sending and just collect
-    # whatever responses came back. Prevents the 25-minute-hang failure
-    # mode when MAC resolution is failing per-packet.
+    # whatever responses came back. Checked INSIDE the per-port loop — one
+    # host with 65k ports used to blow straight through it.
     max_wall_s = max(30.0, 0.05 * len(targets) * len(ports))  # 0.05s/probe budget
     start_wall = time.perf_counter()
 
     inter = 1.0 / rate_pps if rate_pps > 0 else 0
     aborted_early = False
-    for attempt in range(retries):
+    sent = 0
+    from .ports import current_shutdown_token
+    token = current_shutdown_token()      # per call (replaced per scan)
+    for _attempt in range(retries):
         if aborted_early:
             break
         for t in targets:
-            if time.perf_counter() - start_wall > max_wall_s:
-                log.warning("SYN scan: wall-clock budget exceeded (%.0fs), "
-                            "stopping sender", max_wall_s)
-                aborted_early = True
+            if aborted_early:
                 break
             for p in ports:
-                pkt = IP(dst=t) / TCP(sport=src_port_base, dport=p,
-                                       flags="S",
-                                       seq=random.randint(0, 2**32 - 1))
+                if token is not None and token.is_set():
+                    log.warning("SYN scan: shutdown requested, stopping sender")
+                    aborted_early = True
+                    break
+                if time.perf_counter() - start_wall > max_wall_s:
+                    log.warning("SYN scan: wall-clock budget exceeded (%.0fs), "
+                                "stopping sender", max_wall_s)
+                    aborted_early = True
+                    break
+                pkt = IP(dst=t) / TCP(sport=src_port, dport=p, flags="S",
+                                       seq=matcher.isn(t, p))
                 try:
                     send(pkt, verbose=False)
+                    sent += 1
                 except Exception as e:
                     log.debug("syn send %s:%d failed: %s", t, p, e)
                 if inter:
@@ -116,25 +135,79 @@ def syn_scan(targets: Iterable[str], ports: list[int], *,
     # Drain time (but capped — never wait longer than the budget remainder)
     drain = min(timeout, max(1.0, max_wall_s
                               - (time.perf_counter() - start_wall)))
+    if token is not None and token.is_set():
+        drain = min(drain, 0.5)
     time.sleep(drain)
     sniffer.stop()
 
-    out = {ip: sorted(ports) for ip, ports in open_ports.items()}
-    total = sum(len(ports) for ports in out.values())
+    if aborted_early:
+        total_probes = len(targets) * len(ports) * max(1, retries)
+        why = ("a shutdown request" if token is not None and token.is_set()
+               else f"its {max_wall_s:.0f}s wall-clock budget")
+        try:
+            from ..core.notices import add_notice
+            add_notice("syn-scan",
+                       f"SYN scan stopped early ({why}) after {sent}/"
+                       f"{total_probes} probes; unsent ports were NOT tested",
+                       "warning")
+        except Exception:  # noqa: BLE001
+            pass
+
+    out = {ip: sorted(found) for ip, found in open_ports.items()}
+    total = sum(len(found) for found in out.values())
     log.info("SYN scan complete: %d open port(s) across %d host(s)",
              total, len(out))
     return out
 
 
-def _on_reply(pkt, open_ports: dict, valid_ports: set):
-    """Sniffer callback. Records SYN-ACK = open."""
+def _norm_ip(ip: str) -> str:
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return ip
+
+
+class _ReplyMatcher:
+    """Validates sniffed SYN-ACKs against what we actually probed."""
+
+    def __init__(self, targets: list[str], ports: list[int], src_port: int,
+                 secret: bytes):
+        self.targets = {_norm_ip(t) for t in targets}
+        self.ports = set(ports)
+        self.src_port = src_port
+        self.secret = secret
+
+    def isn(self, target: str, port: int) -> int:
+        h = hashlib.blake2b(_norm_ip(target).encode() + struct.pack(">H", port),
+                            key=self.secret, digest_size=4).digest()
+        return int.from_bytes(h, "big")
+
+    def matches(self, src_ip: str, sport: int, dport: int, ack: int) -> bool:
+        src = _norm_ip(src_ip)
+        if src not in self.targets or sport not in self.ports:
+            return False
+        if dport != self.src_port:
+            return False
+        return ack == (self.isn(src, sport) + 1) & 0xFFFFFFFF
+
+
+def _on_reply(pkt, open_ports: dict, matcher) -> None:
+    """Sniffer callback. Records a SYN-ACK as open only if it answers one of
+    OUR probes (target IP, probed port, our source port, our ISN + 1)."""
     try:
         ip_src = pkt["IP"].src
-        sport = int(pkt["TCP"].sport)
-        flags = int(pkt["TCP"].flags)
+        tcp = pkt["TCP"]
+        sport = int(tcp.sport)
+        flags = int(tcp.flags)
         # SYN-ACK = SYN (0x02) + ACK (0x10) = 0x12
-        if flags & 0x12 == 0x12 and sport in valid_ports:
-            open_ports[ip_src].add(sport)
+        if flags & 0x12 != 0x12:
+            return
+        if isinstance(matcher, (set, frozenset)):     # legacy call shape
+            if sport in matcher:
+                open_ports[ip_src].add(sport)
+            return
+        if matcher.matches(ip_src, sport, int(tcp.dport), int(tcp.ack)):
+            open_ports[_norm_ip(ip_src)].add(sport)
     except Exception:
         pass
 

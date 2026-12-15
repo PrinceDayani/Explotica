@@ -88,10 +88,14 @@ SERVICE_SIGNATURES: list[tuple[re.Pattern, str, Optional[re.Pattern]]] = [
     # HTTP responses (any port):
     (re.compile(rb"^HTTP/[\d.]+\s+\d{3}", re.MULTILINE),
      "http", None),
-    # MySQL handshake — starts with [length:3][seq:1][protocol:1] usually 10
-    # followed by version string ending in NUL
-    (re.compile(rb"^\x00-\x00\x00.\x0a", re.DOTALL),
-     "mysql", None),  # version extracted in special-case below
+    # MySQL / MariaDB — the binary handshake is decoded by
+    # parse_mysql_handshake() before this table is consulted. This entry
+    # matches the DECORATED banner text that _clean_text() produces
+    # ("MySQL 8.0.33", "MariaDB 10.6.12 (5.5.5-10.6.12-MariaDB)") so that
+    # re-identifying a stored banner (async path) still yields mysql.
+    (re.compile(rb"^(MariaDB|MySQL) (?:error \d+|(\d+\.\d+\.\d+))"),
+     "mysql",
+     re.compile(rb"^(MariaDB|MySQL) (\d+\.\d+\.\d+)?")),
     # PostgreSQL — responds with 'E' (error) to bad startup, or 'R' (auth req)
     (re.compile(rb"^[ER]\x00\x00\x00", re.DOTALL),
      "postgres", None),
@@ -125,10 +129,88 @@ SERVICE_SIGNATURES: list[tuple[re.Pattern, str, Optional[re.Pattern]]] = [
 ]
 
 
+_MYSQL_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
+_MARIADB_VERSION_RE = re.compile(r"^(?:5\.5\.5-)?(\d+\.\d+\.\d+)")
+
+
+def parse_mysql_handshake(data: bytes) -> Optional[dict]:
+    """Decode a MySQL/MariaDB server greeting (or its connect-time ERR packet).
+
+    Wire format: [payload length: 3 bytes LE][sequence id: 1][payload].
+    Greeting payload: protocol version byte (0x0a = protocol 10, 0x09 = 9)
+    then the NUL-terminated server version string. MariaDB 10.x+ prefixes
+    its version with "5.5.5-" for old-client compatibility
+    ("5.5.5-10.6.12-MariaDB-log"), so the REAL version is the part after
+    that prefix. An ERR packet (0xff) is sent instead when the client host
+    is not allowed ("Host 'x' is not allowed to connect to this MySQL
+    server", error 1130).
+
+    Returns {"product": "MySQL"|"MariaDB", "version": "8.0.33" | None,
+    "raw_version": str, "protocol": int} or, for ERR packets,
+    {"product", "version": None, "error_code", "error"}. None if the bytes
+    are not a MySQL greeting.
+    """
+    if not data or len(data) < 7:
+        return None
+    plen = data[0] | (data[1] << 8) | (data[2] << 16)
+    seq = data[3]
+    kind = data[4]
+    if seq != 0 or plen < 3:
+        return None
+    if kind in (0x0a, 0x09):
+        end = data.find(b"\x00", 5)
+        if end <= 5 or end - 5 > 80 or plen < end - 4:
+            return None
+        raw_b = data[5:end]
+        if not all(0x20 <= b < 0x7f for b in raw_b):
+            return None
+        raw = raw_b.decode("ascii")
+        if not raw[:1].isdigit():
+            return None
+        is_maria = "mariadb" in raw.lower()
+        m = (_MARIADB_VERSION_RE.match(raw) if is_maria
+             else _MYSQL_VERSION_RE.match(raw))
+        return {"product": "MariaDB" if is_maria else "MySQL",
+                "version": m.group(1) if m else None,
+                "raw_version": raw, "protocol": kind}
+    if kind == 0xff and plen >= 3:
+        code = data[5] | (data[6] << 8)
+        msg_b = data[7:4 + plen]
+        if msg_b.startswith(b"#") and len(msg_b) >= 6:
+            msg_b = msg_b[6:]                  # "#HY000" SQL-state marker
+        msg = msg_b.decode("utf-8", "replace").strip()
+        if not (1000 <= code < 10000) or not msg:
+            return None
+        if "mysql" not in msg.lower() and "mariadb" not in msg.lower() \
+                and "host" not in msg.lower():
+            return None
+        return {"product": "MariaDB" if "mariadb" in msg.lower() else "MySQL",
+                "version": None, "error_code": code, "error": msg[:160]}
+    return None
+
+
+def mysql_banner_text(info: dict) -> str:
+    """Human banner for a parsed handshake. MariaDB leads with the word
+    "MariaDB" and the CLEAN version so version parsers never read the
+    "5.5.5-" compatibility prefix as an Oracle MySQL 5.5.5."""
+    if info.get("error_code") is not None:
+        return f"{info['product']} error {info['error_code']}: {info.get('error', '')}"[:240]
+    raw = info.get("raw_version") or ""
+    if info["product"] == "MariaDB":
+        ver = info.get("version") or "unknown"
+        return f"MariaDB {ver} ({raw})"[:240]
+    return f"MySQL {raw}"[:240]
+
+
 def _identify_protocol(data: bytes) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Walk SERVICE_SIGNATURES; return (service, product, version) on first match."""
     if not data:
         return (None, None, None)
+    # Binary MySQL/MariaDB greeting: its protocol byte 0x0a is a newline, so
+    # the MULTILINE text signatures below would mis-read it — decode first.
+    hs = parse_mysql_handshake(data)
+    if hs:
+        return ("mysql", hs["product"], hs.get("version"))
     for pattern, service, version_re in SERVICE_SIGNATURES:
         if pattern.search(data):
             product = None
@@ -238,6 +320,69 @@ def _tls_handshake_only(host: str, port: int, timeout: float) -> Optional[bytes]
         return None
 
 
+_HTTP_TLS_REJECTION_RE = re.compile(
+    rb"plain HTTP request was sent to HTTPS|HTTP request to an HTTPS server|"
+    rb"requires TLS|speak(?:ing)? plain HTTP to an SSL|SSL-enabled server port|"
+    rb"use the HTTPS scheme|Client sent an HTTP request to an HTTPS",
+    re.IGNORECASE)
+
+
+def looks_like_tls_rejection(data: Optional[bytes]) -> bool:
+    """True when a plaintext probe hit a TLS listener: the reply is a TLS
+    record (alert 0x15 / handshake 0x16, version 0x03xx) or an HTTP 400
+    telling us to use HTTPS. Those ports need the HTTPS probe instead."""
+    if not data:
+        return False
+    if len(data) >= 3 and data[0] in (0x15, 0x16) and data[1] == 0x03 \
+            and data[2] <= 0x04:
+        return True
+    return bool(data.startswith(b"HTTP/")
+                and _HTTP_TLS_REJECTION_RE.search(data[:2048]))
+
+
+def _https_probe(host: str, port: int,
+                 timeout: float) -> tuple[bool, Optional[bytes]]:
+    """TLS handshake + HTTP GET. Returns (handshake_ok, response_bytes).
+
+    handshake_ok=True with no bytes means "speaks TLS, said nothing" — the
+    separate handshake-only probe is then unnecessary.
+    """
+    try:
+        raw = socket.create_connection((host, port), timeout=timeout)
+    except (socket.timeout, OSError):
+        return (False, None)
+    sock = None
+    try:
+        raw.settimeout(timeout)
+        ctx = ssl._create_unverified_context()
+        try:
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+        except (socket.timeout, OSError, ssl.SSLError, ValueError):
+            return (False, None)
+        from ..core.constants import USER_AGENT
+        req = (f"GET / HTTP/1.0\r\nHost: {host}\r\n"
+               f"User-Agent: {USER_AGENT}\r\n"
+               f"Accept: */*\r\nConnection: close\r\n\r\n").encode()
+        chunks: list[bytes] = []
+        try:
+            sock.sendall(req)
+            while sum(len(c) for c in chunks) < 4096:
+                ch = sock.recv(1024)
+                if not ch:
+                    break
+                chunks.append(ch)
+                if b"\r\n\r\n" in b"".join(chunks):
+                    break
+        except (socket.timeout, OSError, ssl.SSLError):
+            pass
+        return (True, b"".join(chunks) or None)
+    finally:
+        try:
+            (sock or raw).close()
+        except Exception:
+            pass
+
+
 def _crlf_kick(host: str, port: int, timeout: float) -> Optional[bytes]:
     """Send bare CR-LF and read. Kicks some text-protocol servers."""
     try:
@@ -264,6 +409,9 @@ def _clean_text(data: bytes, max_len: int = 240) -> str:
         return ""
     if data == b"<<TLS-handshake-OK>>":
         return "TLS handshake succeeded (no application data)"
+    hs = parse_mysql_handshake(data)
+    if hs:
+        return mysql_banner_text(hs)[:max_len]
     printable = sum(1 for b in data if 0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D))
     if printable / max(len(data), 1) < 0.65:
         preview = data[:16].hex(" ")
@@ -333,32 +481,38 @@ def grab_banner_full(ip: str, port: int,
         service, product, version = _identify_protocol(data)
         return (_clean_text(data), service, product, version, probes)
 
-    # Step 2: pick cascade order based on port hint
-    prefer_tls_first = port in TLS_HINT_PORTS
-
-    if prefer_tls_first:
-        cascade = ["https-get", "tls-handshake", "http-get",
-                    "crlf-kick"]
-    elif port in HTTP_HINT_PORTS:
-        cascade = ["http-get", "tls-handshake", "https-get",
-                    "crlf-kick"]
+    # Step 2: pick cascade order based on port hint (ORDER only — every probe
+    # is still tried). The HTTPS probe also covers "TLS but not HTTP": a
+    # successful handshake with no reply is reported as service "tls".
+    if port in TLS_HINT_PORTS:
+        cascade = ["https-get", "http-get", "crlf-kick"]
     else:
-        # Unknown port — try HTTP first (cheaper than TLS handshake)
-        cascade = ["http-get", "tls-handshake", "https-get",
-                    "crlf-kick"]
+        # Unknown / HTTP-hinted port — plaintext HTTP first (cheaper); if the
+        # reply is a TLS alert or a "use HTTPS" 400, the HTTPS probe runs
+        # next, so HTTPS on non-standard ports still gets a real banner.
+        cascade = ["http-get", "https-get", "crlf-kick"]
 
+    tls_rejection: Optional[bytes] = None
+    tls_ok = False
     for probe_name in cascade:
         probes.append(probe_name)
         if probe_name == "http-get":
             data = _http_probe(ip, port, tls=False, timeout=timeout)
+            if looks_like_tls_rejection(data):
+                tls_rejection = data
+                continue
         elif probe_name == "https-get":
-            data = _http_probe(ip, port, tls=True, timeout=timeout)
-        elif probe_name == "tls-handshake":
-            data = _tls_handshake_only(ip, port, timeout=timeout)
-            # Strong signal that the port speaks TLS even if no banner
-            if data == b"<<TLS-handshake-OK>>":
+            tls_ok, data = _https_probe(ip, port, timeout=timeout)
+            if tls_ok and data:
+                service, product, version = _identify_protocol(data)
+                if service == "http":
+                    service = "https"
+                return (_clean_text(data), service or "tls", product,
+                        version, probes)
+            if tls_ok:
                 return ("TLS handshake succeeded (no application data)",
                         "tls", None, None, probes)
+            continue
         elif probe_name == "crlf-kick":
             data = _crlf_kick(ip, port, timeout=timeout)
         else:
@@ -367,6 +521,11 @@ def grab_banner_full(ip: str, port: int,
             service, product, version = _identify_protocol(data)
             return (_clean_text(data), service, product, version, probes)
 
+    if tls_rejection is not None:
+        # Plaintext got a TLS-style rejection but our handshake failed
+        # (e.g. mutual-TLS / ancient ciphers): still evidence of TLS.
+        return ("TLS listener (rejected plaintext; handshake failed)",
+                "tls", None, None, probes)
     return (None, None, None, None, probes)
 
 

@@ -10,8 +10,6 @@ a separate device (almost always a router) that could itself be scanned.
 from __future__ import annotations
 
 import logging
-import socket
-import struct
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -100,8 +98,15 @@ def dhcp_discover(interface: Optional[str] = None,
 # ── Traceroute ────────────────────────────────────────────────────────────
 def traceroute_to(target: str, max_hops: int = 20,
                   timeout: float = 2.0) -> Optional[list[dict]]:
-    """Send ICMP echoes with increasing TTL, capture each hop IP."""
-    s = _import_scapy()
+    """Send ICMP echoes with increasing TTL, capture each hop IP.
+
+    Returns one dict per TTL: {"ttl", "ip", "rtt_ms"}. When the destination
+    itself answers, that final hop carries "is_destination": True; if the
+    sweep ran out of hops first, the last entry carries
+    "destination_reached": False so a truncated path is never mistaken for
+    a complete one.
+    """
+    _import_scapy()                       # raises a clear error without scapy
     from scapy.all import IP, ICMP, sr1
     hops: list[dict] = []
     final_reached = False
@@ -111,17 +116,20 @@ def traceroute_to(target: str, max_hops: int = 20,
         if reply is None:
             hops.append({"ttl": ttl, "ip": None, "rtt_ms": None})
             continue
-        # Capture src + RTT
-        rtt = getattr(reply, "time", None)
-        hops.append({
-            "ttl": ttl,
-            "ip": reply.src,
-            "rtt_ms": round((reply.time - pkt.sent_time) * 1000, 2)
-                if hasattr(reply, "time") and hasattr(pkt, "sent_time") else None,
-        })
+        rtt = None
+        if getattr(reply, "time", None) is not None \
+                and getattr(pkt, "sent_time", None) is not None:
+            rtt = round((reply.time - pkt.sent_time) * 1000, 2)
+        hop = {"ttl": ttl, "ip": reply.src, "rtt_ms": rtt}
+        hops.append(hop)
         if reply.src == target:
+            hop["is_destination"] = True
             final_reached = True
             break
+    if hops and not final_reached:
+        hops[-1]["destination_reached"] = False
+        log.info("traceroute %s: destination not reached within %d hops",
+                 target, max_hops)
     return hops
 
 

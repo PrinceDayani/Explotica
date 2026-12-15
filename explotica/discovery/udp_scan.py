@@ -38,7 +38,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
 from ..core.models import Port
@@ -266,7 +266,8 @@ def _run_round(states: dict[str, HostState],
                workers: int, global_rate: float,
                progress: Optional[Callable[[str], None]],
                done_counter: list, total: int,
-               evasion: Optional[Evasion] = None
+               evasion: Optional[Evasion] = None,
+               token=None,
                ) -> list[tuple[str, int, str, object, Optional[float]]]:
     """Probe every (host, port) in `round_targets` once, interleaved across hosts.
 
@@ -303,6 +304,8 @@ def _run_round(states: dict[str, HostState],
         # Feeder loop: round-robin hosts, submit a target only when its host has
         # a token AND the global cap allows AND a worker slot is free.
         while any(queues[ip] for ip in queues):
+            if token is not None and token.is_set():
+                break                                  # shutdown: stop feeding
             progressed = False
             for ip in list(queues):
                 q = queues[ip]
@@ -334,6 +337,8 @@ def _scan_core(ips: list[str], ports: list[int], *,
                evasion: Optional[Evasion] = None
                ) -> dict[str, list[Port]]:
     """Shared scheduler core for both scan_udp and scan_udp_multi."""
+    from .ports import current_shutdown_token, report_interrupted
+    token = current_shutdown_token()       # per call: replaced per scan
     states = {ip: HostState(ip, min_rto, max_rto, default_timeout) for ip in ips}
     # Round 0: probe every port on every host. Later rounds: only silent ports.
     pending: dict[str, list[int]] = {ip: list(ports) for ip in ips}
@@ -344,13 +349,17 @@ def _scan_core(ips: list[str], ports: list[int], *,
         active = {ip: p for ip, p in pending.items() if p}
         if not active:
             break
+        if token is not None and token.is_set():
+            break
         final = (rnd == retries)
         t0 = time.monotonic()
         round_results = _run_round(
             states, active, workers=workers, global_rate=max_rate,
             progress=progress, done_counter=done_counter, total=total,
-            evasion=evasion)
+            evasion=evasion, token=token)
         elapsed = max(1e-3, time.monotonic() - t0)
+        if token is not None and token.is_set():
+            final = True        # no further rounds: classify what we have
 
         refused_per_host: dict[str, int] = {ip: 0 for ip in active}
         next_silent: dict[str, list[int]] = {ip: [] for ip in active}
@@ -389,8 +398,12 @@ def _scan_core(ips: list[str], ports: list[int], *,
             if remaining:
                 progress(f"udp: round {rnd + 1} done, {remaining} still silent")
 
-    if deep:
+    interrupted = token is not None and token.is_set()
+    if deep and not interrupted:
         _deep_probes_all(states, default_timeout, evasion=evasion)
+    if interrupted:
+        for ip, hs in states.items():
+            report_interrupted(ip, len(hs.resolved), len(ports), "UDP")
 
     return {ip: sorted(hs.resolved.values(), key=lambda p: p.number)
             for ip, hs in states.items()}
