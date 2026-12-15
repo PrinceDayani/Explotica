@@ -116,3 +116,32 @@ def test_age_format_buckets():
 def test_iso_to_local_handles_garbage():
     assert H.iso_to_local(None) == "?"
     assert H.iso_to_local("not-a-date")          # returns something, no raise
+
+
+# ── Robustness: non-object / oddly-typed JSON (F1) ────────────────────────────
+@pytest.mark.parametrize("payload", ["[1, 2, 3]", '"just a string"', "42", "null",
+                                     '{"hosts": "nope", "target": 5}',
+                                     '{"hosts": [1, {"ports": [null, {"cves": [3]}]}]}',
+                                     '{"duration_s": "slow", "hosts": []}'])
+def test_odd_json_never_raises(tmp_path, payload):
+    (tmp_path / "odd.json").write_text(payload, encoding="utf-8")
+    (meta,) = H.list_scans(tmp_path)
+    meta.row()                       # renders without raising
+    if payload.lstrip().startswith("{"):
+        assert meta.ok
+    else:
+        assert meta.ok is False and meta.error
+
+
+# ── `load <#>` follows the listing the user last saw (F6) ─────────────────────
+def test_resolve_index_uses_given_sort(scans_dir):
+    risk = H.list_scans(scans_dir, sort="risk")
+    assert H.resolve_scan("1", scans_dir, sort="risk") == risk[0].path
+    assert risk[0].name == "a.json"
+    assert H.resolve_scan("1", scans_dir).name == "b.json"   # recent default
+
+
+def test_resolve_index_uses_explicit_listing(scans_dir):
+    listing = [scans_dir / "broken.json", scans_dir / "a.json"]
+    assert H.resolve_scan("2", scans_dir, listing=listing) == scans_dir / "a.json"
+    assert H.resolve_scan("3", scans_dir, listing=listing) is None

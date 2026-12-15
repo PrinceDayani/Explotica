@@ -106,7 +106,8 @@ def _handled_signals() -> list[int]:
 
 
 @contextlib.contextmanager
-def scan_session(on_force_exit: Optional[Callable[[], None]] = None):
+def scan_session(on_force_exit: Optional[Callable[[], None]] = None, *,
+                 hard_exit: bool = True):
     """Install graceful-shutdown handlers for ONE scan, then restore.
 
     - Resets the shutdown token, so a Ctrl+C from a previous scan in the same
@@ -118,6 +119,9 @@ def scan_session(on_force_exit: Optional[Callable[[], None]] = None):
     - Second signal: run `on_force_exit` (best-effort flush) and exit the
       process immediately with 130 — `sys.exit` would wait for worker
       threads, which is exactly what a forced exit must not do.
+      With hard_exit=False (scan embedded in a long-lived process such as
+      the REPL shell) it raises KeyboardInterrupt instead, so the host
+      process survives.
     - Restores the previous handlers on exit, so the shell's own Ctrl+C
       handling works again after the scan.
     Off the main thread (signals can't be installed) it only resets the token.
@@ -140,6 +144,8 @@ def scan_session(on_force_exit: Optional[Callable[[], None]] = None):
                     on_force_exit()
                 except Exception:  # noqa: BLE001
                     pass
+            if not hard_exit:
+                raise KeyboardInterrupt
             os._exit(130)
         sys.stderr.write("\nexplotica: " + signame + " received - stopping "
                          "(finishing in-flight probes, saving partial results; "

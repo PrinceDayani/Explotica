@@ -7,8 +7,9 @@ rehydrating ScanResult objects), and ranks them. The shell renders the result
 as a Rich table; the TUI renders it as a selectable DataTable — same data,
 two views.
 
-Parsing is defensive: a corrupt or half-written JSON becomes a ``ScanMeta`` with
-``ok=False`` rather than raising, so one bad file never breaks the listing.
+Parsing is defensive: a corrupt, half-written or non-object JSON (e.g. a list)
+becomes a ``ScanMeta`` with ``ok=False`` rather than raising, so one bad file
+never breaks the listing.
 """
 
 from __future__ import annotations
@@ -91,29 +92,49 @@ def _summarize(path: Path) -> ScanMeta:
                 size_kb=round(st.st_size / 1024, 1))
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"not a scan object (top-level {type(data).__name__})")
+        return _meta_from_doc(data, base)
     except Exception as e:  # noqa: BLE001 — a bad file is a row, not a crash
         return ScanMeta(target="", started_at=None, duration_s=0.0,
                         host_count=0, up_count=0, open_ports=0, cve_count=0,
                         kev_count=0, scanner_version="", ok=False,
-                        error=str(e), **base)
-    hosts = data.get("hosts", []) or []
-    up = sum(1 for h in hosts if h.get("is_up", True))
+                        error=str(e) or type(e).__name__, **base)
+
+
+def _as_list(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _meta_from_doc(data: dict, base: dict) -> ScanMeta:
+    hosts = [h for h in _as_list(data.get("hosts")) if isinstance(h, dict)]
+    up = sum(1 for h in hosts if h.get("is_up", True) is not False)
     open_ports = cve = kev = 0
     for h in hosts:
-        for p in h.get("ports", []) or []:
-            if p.get("state") == "open":
+        for p in _as_list(h.get("ports")):
+            if not isinstance(p, dict):
+                continue
+            if (p.get("state") or "open") == "open":
                 open_ports += 1
-            for c in p.get("cves", []) or []:
+            for c in _as_list(p.get("cves")):
+                if not isinstance(c, dict):
+                    continue
                 cve += 1
                 if c.get("in_kev"):
                     kev += 1
+    try:
+        duration = float(data.get("duration_s") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    target = data.get("target")
+    version = data.get("scanner_version")
     return ScanMeta(
-        target=data.get("target", ""),
-        started_at=data.get("started_at"),
-        duration_s=float(data.get("duration_s", 0) or 0),
+        target=str(target) if target is not None else "",
+        started_at=data.get("started_at") if isinstance(data.get("started_at"), str) else None,
+        duration_s=duration,
         host_count=len(hosts), up_count=up, open_ports=open_ports,
         cve_count=cve, kev_count=kev,
-        scanner_version=data.get("scanner_version", ""),
+        scanner_version=str(version) if version is not None else "",
         **base,
     )
 
@@ -153,24 +174,33 @@ def list_scans(scans_dir: str | Path = "scans", *, sort: str = "recent",
     return metas[:limit] if limit else metas
 
 
-def resolve_scan(ref: str, scans_dir: str | Path = "scans") -> Optional[Path]:
-    """Resolve a scan reference to a path: a 1-based index into the recent
-    listing, a bare filename in scans/, or a direct path. None if not found.
+def resolve_scan(ref: str, scans_dir: str | Path = "scans", *,
+                 sort: str = "recent",
+                 listing: Optional[list[Path]] = None) -> Optional[Path]:
+    """Resolve a scan reference to a path: a 1-based index, a bare filename
+    in scans/, or a direct path. None if not found.
+
+    A number indexes into `listing` (the exact order the user was last shown,
+    e.g. after `scans --risk`) when given, else into list_scans(sort=sort) —
+    so `load 2` always means "row 2 of the table I just looked at".
     """
     ref = ref.strip().strip('"').strip("'")
     if not ref:
+        return None
+    # 1-based index into the listing the user saw
+    if ref.isdigit():
+        paths = (list(listing) if listing is not None
+                 else [m.path for m in list_scans(scans_dir, sort=sort)])
+        i = int(ref) - 1
+        if 0 <= i < len(paths):
+            return Path(paths[i])
+        if Path(ref).exists():       # a file literally named "3"
+            return Path(ref)
         return None
     # Direct path / relative path that exists
     p = Path(ref)
     if p.exists():
         return p
-    # 1-based index into the recent listing
-    if ref.isdigit():
-        metas = list_scans(scans_dir, sort="recent")
-        i = int(ref) - 1
-        if 0 <= i < len(metas):
-            return metas[i].path
-        return None
     # Bare name inside scans/
     candidate = Path(scans_dir) / ref
     if candidate.exists():
@@ -183,7 +213,7 @@ def resolve_scan(ref: str, scans_dir: str | Path = "scans") -> Optional[Path]:
 
 
 def iso_to_local(iso: Optional[str]) -> str:
-    if not iso:
+    if not iso or not isinstance(iso, str):
         return "?"
     try:
         dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))

@@ -322,3 +322,16 @@ def test_rich_intel_scans_tls_on_non_web_ports(monkeypatch):
                                   Port(number=636, state="open", service="ldaps")])
     scanner._rich_intel_host(h)
     assert sorted(calls) == [636, 993] and h.ports[0].tls_info == {"ok": 1}
+
+
+def test_embedded_second_ctrl_c_raises_instead_of_exiting():
+    """Shell scans run in-process: a forced stop must not kill the REPL."""
+    import os
+    handler_ref = {}
+    with shutdown.scan_session(hard_exit=False):
+        h = signal.getsignal(signal.SIGINT)
+        handler_ref["h"] = h
+        shutdown.get_token().request("first")
+        with pytest.raises(KeyboardInterrupt):
+            h(signal.SIGINT, None)
+    assert os.getpid()  # still alive

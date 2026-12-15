@@ -120,6 +120,7 @@ explotica = "explotica.cli:main"
 explotica-tui = "explotica.ui.tui:main"
 explotica-dashboard = "explotica.output.dashboard:main"
 explotica-shell = "explotica.ui.shell:launch_shell"
+explotica-daemon = "explotica.runtime.daemon:main"
 
 [project.urls]
 "Homepage" = "https://github.com/PrinceDayani/Explotica"
@@ -134,9 +135,10 @@ include-package-data = true
 include = ["explotica*"]
 
 [tool.setuptools.package-data]
-explotica = [
-    "*.json",  # db_dispatch.json + similar data files
-]
+# "*" applies to EVERY package: data files in sub-packages (e.g.
+# explotica/credentialed/db_dispatch.json) are otherwise left out of wheels.
+"*" = ["*.json"]
+explotica = ["output/static/*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "explotica.core.constants.SCANNER_VERSION"}

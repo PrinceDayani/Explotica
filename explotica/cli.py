@@ -1443,7 +1443,9 @@ def main(argv: list[str] | None = None) -> int:
 
     from .safety_kit.shutdown import scan_session
     try:
-        with scan_session():
+        # Embedded (shell/tests pass argv): a second Ctrl+C must not kill
+        # the host process — raise KeyboardInterrupt instead of os._exit.
+        with scan_session(hard_exit=argv is None):
             if loaded is None or reanalysing:
                 progress_obj.start()
             try:
@@ -1538,6 +1540,9 @@ def main(argv: list[str] | None = None) -> int:
             serve(dash_json, host="127.0.0.1", port=args.dashboard_port)
         except KeyboardInterrupt:
             console.print("\n[dim]Dashboard stopped.[/dim]")
+        except OSError as e:   # port in use / bind failure
+            console.print(f"[red]Could not start the dashboard:[/red] {_esc(str(e))}")
+            return 1
 
     return _exit_code(result, render_ok)
 
