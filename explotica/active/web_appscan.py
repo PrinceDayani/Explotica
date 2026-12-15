@@ -540,6 +540,7 @@ def scan_hosts_webapps(hosts: list, *,
                         timeout: float = 5.0,
                         max_pages: int = 25,
                         include_time_based: bool = False,
+                        login_creds: Optional[dict] = None,
                         workers: int = 4) -> dict[str, dict]:
     """Run the web-app scanner against each host's HTTP/HTTPS open ports."""
     from ..core.port_classifier import is_http_like, is_https
@@ -560,6 +561,7 @@ def scan_hosts_webapps(hosts: list, *,
         futs = {
             pool.submit(scan_web_app, url, max_pages=max_pages,
                         include_time_based=include_time_based,
+                        login_creds=login_creds,
                         timeout=timeout): (ip, url)
             for ip, url in targets
         }

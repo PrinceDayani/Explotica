@@ -11,8 +11,10 @@ This module exposes a singleton ShutdownToken that scanner workers consult.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import signal
 import sys
 import threading
@@ -62,6 +64,13 @@ class ShutdownToken:
         with self._lock:
             self._on_shutdown.append(callback)
 
+    def remove_callback(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            try:
+                self._on_shutdown.remove(callback)
+            except ValueError:
+                pass
+
     def time_since_request(self) -> float:
         """Seconds since shutdown was requested (or 0 if not yet)."""
         if self._requested_at is None:
@@ -87,61 +96,98 @@ def reset() -> None:
 
 
 # ── Signal installation ─────────────────────────────────────────────────
-_signals_installed = False
+def _handled_signals() -> list[int]:
+    sigs = [signal.SIGINT]
+    for name in ("SIGTERM", "SIGBREAK"):   # SIGBREAK = Windows Ctrl+Break,
+        sig = getattr(signal, name, None)  # sent by childproc.terminate_scan
+        if sig is not None:
+            sigs.append(sig)
+    return sigs
+
+
+@contextlib.contextmanager
+def scan_session(on_force_exit: Optional[Callable[[], None]] = None):
+    """Install graceful-shutdown handlers for ONE scan, then restore.
+
+    - Resets the shutdown token, so a Ctrl+C from a previous scan in the same
+      process (the REPL shell runs scans in-process) doesn't leak into this
+      one or permanently disable retries.
+    - First signal: request a graceful stop — the scanner cancels queued
+      hosts, skips remaining phases and returns a partial result that the
+      CLI saves as usual.
+    - Second signal: run `on_force_exit` (best-effort flush) and exit the
+      process immediately with 130 — `sys.exit` would wait for worker
+      threads, which is exactly what a forced exit must not do.
+    - Restores the previous handlers on exit, so the shell's own Ctrl+C
+      handling works again after the scan.
+    Off the main thread (signals can't be installed) it only resets the token.
+    """
+    reset()
+    installed: list[tuple[int, Any]] = []
+
+    def handler(signum: int, frame: Any) -> None:
+        token = get_token()
+        try:
+            signame = signal.Signals(signum).name
+        except ValueError:
+            signame = str(signum)
+        if token.is_set():
+            sys.stderr.write("\nexplotica: second " + signame
+                             + " - forced exit\n")
+            sys.stderr.flush()
+            if on_force_exit is not None:
+                try:
+                    on_force_exit()
+                except Exception:  # noqa: BLE001
+                    pass
+            os._exit(130)
+        sys.stderr.write("\nexplotica: " + signame + " received - stopping "
+                         "(finishing in-flight probes, saving partial results; "
+                         "press Ctrl+C again to force)\n")
+        sys.stderr.flush()
+        token.request(reason=signame)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in _handled_signals():
+            try:
+                installed.append((sig, signal.signal(sig, handler)))
+            except (ValueError, OSError):
+                pass
+    try:
+        yield get_token()
+    finally:
+        for sig, previous in installed:
+            try:
+                signal.signal(sig, previous)
+            except (ValueError, OSError, TypeError):
+                pass
 
 
 def install_signal_handlers(emergency_dump_path: Optional[str] = None,
                               data_provider: Optional[Callable[[], dict]] = None
                               ) -> None:
-    """Install SIGINT + SIGTERM handlers.
+    """Deprecated: kept for API compatibility. Use `scan_session()`.
 
-    Args:
-      emergency_dump_path: if set, write the current scan data here on shutdown
-      data_provider: callable returning the dict to dump
+    Installs process-lifetime handlers (never restored). If both arguments
+    are given, the first signal also dumps `data_provider()` to the path.
     """
-    global _signals_installed
-    if _signals_installed:
-        return
-
-    def emergency_dump():
+    def dump() -> None:
         if not emergency_dump_path or not data_provider:
             return
         try:
             data = data_provider()
-            if not data:
-                return
-            path = Path(emergency_dump_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(path.suffix + ".partial")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            tmp.replace(path)
-            sys.stderr.write("explotica: partial scan written to "
-                              + str(path) + "\n")
-        except Exception as e:
+            if data:
+                _atomic_json(Path(emergency_dump_path), data)
+        except Exception as e:  # noqa: BLE001
             log.error("emergency dump failed: %s", e)
 
-    def handler(signum: int, frame: Any) -> None:
-        signame = signal.Signals(signum).name
-        # If already shutting down, a second signal forces immediate exit
-        if _token.is_set():
-            sys.stderr.write("\nexplotica: second " + signame
-                              + " received — forced exit\n")
-            sys.exit(130)
-        sys.stderr.write("\nexplotica: " + signame
-                          + " received — graceful shutdown (Ctrl+C again for force)\n")
-        _token.request(reason=signame)
-        emergency_dump()
+    get_token().on_shutdown(dump)
+    cm = scan_session(on_force_exit=dump)
+    cm.__enter__()   # intentionally never exited: process-lifetime install
 
-    try:
-        signal.signal(signal.SIGINT, handler)
-    except ValueError:
-        # Not on main thread; skip
-        log.debug("could not install SIGINT handler (not main thread)")
-        return
-    try:
-        signal.signal(signal.SIGTERM, handler)
-    except (ValueError, AttributeError):
-        pass
 
-    _signals_installed = True
-    log.debug("signal handlers installed (graceful shutdown)")
+def _atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".partial")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)

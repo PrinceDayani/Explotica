@@ -152,3 +152,49 @@ class TestNamedBreakers:
         b1 = get_breaker("test-shared")
         b2 = get_breaker("test-shared")
         assert b1 is b2
+
+
+# ── audit H6 regressions ────────────────────────────────────────────────
+def test_zero_attempts_still_calls_once():
+    from explotica.safety_kit.retry import retry
+    calls = []
+
+    @retry(max_attempts=0)
+    def f():
+        calls.append(1)
+        return "ok"
+    assert f() == "ok" and calls == [1]
+
+
+def test_shutdown_raises_instead_of_returning_none():
+    import pytest
+    from explotica.safety_kit import shutdown
+    from explotica.safety_kit.retry import RetryAborted, retry
+    shutdown.reset()
+    shutdown.get_token().request("test")
+    try:
+        @retry(max_attempts=3)
+        def f():
+            return "should not run"
+        with pytest.raises(RetryAborted):
+            f()
+    finally:
+        shutdown.reset()
+
+
+def test_non_transient_errors_are_not_retried():
+    import ssl
+    import urllib.error
+    import pytest
+    from explotica.safety_kit.retry import retry
+    for exc in (ssl.SSLCertVerificationError("bad cert"), PermissionError("no"),
+                urllib.error.HTTPError("u", 404, "nf", {}, None)):
+        calls = []
+
+        @retry(max_attempts=4, base_delay=0)
+        def f():
+            calls.append(1)
+            raise exc
+        with pytest.raises(type(exc)):
+            f()
+        assert calls == [1], type(exc).__name__

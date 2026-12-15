@@ -49,6 +49,31 @@ DEFAULT_RETRY_EXCEPTIONS = (
 )
 
 
+# Subclasses of the retryable types that are NOT transient: retrying a bad
+# certificate, a permission error or a missing file just wastes time.
+NON_TRANSIENT_EXCEPTIONS = (
+    ssl.SSLCertVerificationError,
+    PermissionError,
+    FileNotFoundError,
+    IsADirectoryError,
+    NotADirectoryError,
+)
+_TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+class RetryAborted(RuntimeError):
+    """Shutdown was requested before the call could (re)run. Raised instead
+    of silently returning None, so callers can't mistake it for a result."""
+
+
+def is_transient(exc: BaseException) -> bool:
+    if isinstance(exc, NON_TRANSIENT_EXCEPTIONS):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _TRANSIENT_HTTP
+    return True
+
+
 # ── Backoff strategies ─────────────────────────────────────────────────
 def exponential_backoff(attempt: int, *, base: float = 0.5,
                           cap: float = 30.0,
@@ -81,24 +106,22 @@ def retry(*, max_attempts: int = 3,
     def decorator(fn: Callable[..., T]) -> Callable[..., T]:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs) -> T:
+            from .shutdown import get_token
             last_exc: Optional[BaseException] = None
-            for attempt in range(max_attempts):
+            attempts = max(1, max_attempts)   # always call at least once
+            for attempt in range(attempts):
                 # Honor graceful shutdown — stop retrying on Ctrl+C
-                try:
-                    from .shutdown import get_token
-                    if get_token().is_set():
-                        log.debug("retry %s: shutdown requested, aborting",
-                                  fn.__name__)
-                        break
-                except ImportError:
-                    pass
-
+                if get_token().is_set():
+                    log.debug("retry %s: shutdown requested, aborting", fn.__name__)
+                    if last_exc is not None:
+                        raise last_exc
+                    raise RetryAborted(f"{fn.__name__}: shutdown requested")
                 try:
                     return fn(*args, **kwargs)
                 except retry_on as e:
                     last_exc = e
-                    if attempt == max_attempts - 1:
-                        break  # last attempt; surface the exception
+                    if not is_transient(e) or attempt == attempts - 1:
+                        raise
                     delay = exponential_backoff(
                         attempt, base=base_delay,
                         cap=cap_delay, jitter=jitter,
@@ -109,9 +132,7 @@ def retry(*, max_attempts: int = 3,
                             fn.__name__, attempt + 1, max_attempts,
                             type(e).__name__, delay)
                     time.sleep(delay)
-            if last_exc is not None:
-                raise last_exc
-            return None  # type: ignore[return-value]
+            raise last_exc if last_exc else RetryAborted(fn.__name__)
         return wrapper
     return decorator
 

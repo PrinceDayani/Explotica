@@ -267,6 +267,16 @@ def apply_presets(args) -> tuple[list[str], list[str]]:
     if getattr(args, "ports", None) is None:
         args.ports = "all"
 
+    # Modules that only consume another module's output: turn the producer
+    # on instead of silently producing nothing.
+    for consumer, producer in (("idor_test", "web_crawl"),
+                               ("web_security", "rich_intel"),
+                               ("check_takeover", "dns_enum")):
+        if getattr(args, consumer, False) and not getattr(args, producer, False):
+            setattr(args, producer, True)
+            msgs.append(f"[dim]--{consumer.replace('_', '-')} needs "
+                        f"--{producer.replace('_', '-')}; enabled it.[/dim]")
+
     if getattr(args, "turbo", False):
         args.ultra = args.aggressive = True
         tier = "turbo"
@@ -628,6 +638,241 @@ def render_result(result: ScanResult, show_vulns: bool = False) -> Table:
     return table
 
 
+# Options whose value is a secret. Any of them may be given as `env:NAME` to
+# read the value from the environment instead of the command line (argv is
+# visible to every local user in the process list). Front-ends spawning a
+# child scan pass secrets this way via childproc.spawn_scan(env_extra=...).
+SECRET_OPTIONS = ("ssh_creds", "winrm_creds", "ad_creds", "db_creds",
+                  "kube_token", "snmp_community", "web_login_creds")
+
+
+def resolve_secret_args(args) -> Optional[str]:
+    """Replace `env:NAME` secret values with the environment's value.
+    Returns an error message if a referenced variable is missing."""
+    import os
+    for dest in SECRET_OPTIONS:
+        val = getattr(args, dest, None)
+        if isinstance(val, str) and val.startswith("env:"):
+            name = val[4:]
+            if name not in os.environ:
+                return (f"--{dest.replace('_', '-')} refers to environment variable "
+                        f"{name}, which is not set.")
+            setattr(args, dest, os.environ[name])
+    return None
+
+
+def _check_prerequisites(args) -> Optional[str]:
+    """Flag combinations that would silently do nothing → a clear error."""
+    if (args.bloodhound or args.adcs_audit or args.ticket_risk) and not args.ad_enum:
+        return ("--bloodhound / --adcs-audit / --ticket-risk need --ad-enum DOMAIN "
+                "(and --ad-creds USER:PASSWORD).")
+    if (args.bloodhound or args.adcs_audit or args.ticket_risk) and not args.ad_creds:
+        return "--bloodhound / --adcs-audit / --ticket-risk need --ad-creds USER:PASSWORD."
+    if args.asrep_roast and not args.ad_enum:
+        return "--asrep-roast needs --ad-enum DOMAIN."
+    if args.ssh_key and not args.ssh_creds:
+        return "--ssh-key needs --ssh-creds USER (the key's login name)."
+    if getattr(args, "web_login_creds", None) and not getattr(args, "web_login", None):
+        return "--web-login-creds needs --web-login URL."
+    if getattr(args, "web_login", None) and not args.web_appscan:
+        return "--web-login is used by --web-appscan; add --web-appscan."
+    if args.resume and args.from_json:
+        return "--resume and --from-json can't be combined."
+    return None
+
+
+_MODULE_DESTS = (
+    "vuln_scan", "deep", "use_nmap", "auto_fallback", "use_searchsploit",
+    "rich_intel", "epss_kev", "unmask", "udp_probe", "web_crawl", "shodan",
+    "ssh_enum", "dns_enum", "service_intel", "http_audit", "osint", "netfabric",
+    "honeypot_check", "web_security", "ics", "prioritize", "check_default_creds",
+    "check_takeover", "check_cloud", "ad_enum", "asrep_roast", "bloodhound",
+    "adcs_audit", "ticket_risk", "smtp_audit", "os_fp_db", "verify_cves",
+    "ssh_creds", "winrm_creds", "compliance", "verify_cves_v2", "jwt_crack",
+    "graphql_audit", "dom_xss", "idor_test", "web_fuzz", "db_fingerprint",
+    "snmp_inventory", "web_appscan", "container_scan", "subdomain_enum",
+    "plugins",
+)
+
+
+def _requests_modules(args, web_flow=None) -> bool:
+    """Did this invocation ask for any analysis module? (--from-json)"""
+    return bool(web_flow) or any(getattr(args, d, None) for d in _MODULE_DESTS)
+
+
+def _scan_kwargs(args, progress, udp_evasion, web_flow, ports) -> dict:
+    """run_scan keyword arguments from parsed CLI args — shared by the live,
+    --auto and --from-json branches so no branch can silently drop a flag."""
+    web_login = None
+    if getattr(args, "web_login", None):
+        user, _, pw = (args.web_login_creds or "").partition(":")
+        web_login = {"login_url": args.web_login, "username": user, "password": pw}
+    return dict(
+        use_arp=not args.no_arp,
+        skip_discovery=args.no_ping,
+        ports=ports,
+        port_timeout=args.port_timeout,
+        banner_timeout=args.banner_timeout,
+        host_workers=args.workers,
+        skip_banners=args.no_banners,
+        vuln_scan=args.vuln_scan,
+        deep=args.deep,
+        use_nmap=args.use_nmap,
+        auto_fallback=args.auto_fallback,
+        use_searchsploit=args.use_searchsploit,
+        rich_intel=args.rich_intel,
+        epss_kev=args.epss_kev,
+        unmask=args.unmask,
+        udp_probe=args.udp_probe,
+        udp_full=args.udp_full,
+        udp_raw=args.udp_raw,
+        udp_evasion=udp_evasion,
+        web_crawl_enabled=args.web_crawl,
+        shodan_enabled=args.shodan,
+        ssh_enum_enabled=args.ssh_enum,
+        dns_enum_enabled=args.dns_enum,
+        service_intel_enabled=args.service_intel,
+        http_audit_enabled=args.http_audit,
+        osint_enabled=args.osint,
+        netfabric_enabled=args.netfabric,
+        async_io=args.async_io,
+        syn_scan_enabled=args.syn_scan,
+        honeypot_check=args.honeypot_check,
+        web_security_check=args.web_security,
+        ics_check=args.ics,
+        prioritize_scores=args.prioritize,
+        check_default_creds=args.check_default_creds,
+        check_takeover=args.check_takeover,
+        check_cloud=bool(args.check_cloud),
+        cloud_keyword=args.check_cloud,
+        ad_enum_domain=args.ad_enum,
+        asrep_roast=args.asrep_roast,
+        ad_credentials=_parse_ad_creds(args),
+        bloodhound_collect=args.bloodhound,
+        adcs_audit=args.adcs_audit,
+        ticket_risk=args.ticket_risk,
+        smtp_audit=args.smtp_audit,
+        os_fp_db=args.os_fp_db,
+        verify_cve_probes=args.verify_cves,
+        credentialed_scan_enabled=bool(args.ssh_creds),
+        ssh_credentials=(_parse_ssh_creds(args.ssh_creds, args.ssh_key)
+                         if args.ssh_creds else None),
+        winrm_credentialed=bool(args.winrm_creds),
+        winrm_credentials=(_parse_winrm_creds(args.winrm_creds, args.winrm_transport)
+                           if args.winrm_creds else None),
+        compliance_frameworks=([f.strip() for f in args.compliance.split(",") if f.strip()]
+                               if args.compliance else None),
+        verify_cves_v2=args.verify_cves_v2,
+        web_fuzz_enabled=args.web_fuzz,
+        sqli_time_based=args.sqli_time,
+        jwt_crack=args.jwt_crack,
+        graphql_audit=args.graphql_audit,
+        dom_xss=args.dom_xss,
+        idor_passive=args.idor_test,
+        nmap_timeout=args.nmap_timeout,
+        include_closed=not args.open_only,
+        include_filtered=not args.open_only and not args.exclude_filtered,
+        db_fingerprint_enabled=args.db_fingerprint,
+        db_credentials=_resolve_db_credentials(args),
+        snmp_inventory_enabled=args.snmp_inventory,
+        snmp_creds={"version": "2c", "community": args.snmp_community},
+        web_appscan_enabled=args.web_appscan,
+        web_appscan_login=web_login,
+        container_scan_enabled=args.container_scan,
+        kube_token=args.kube_token,
+        subdomain_enum_enabled=args.subdomain_enum,
+        subdomain_wordlist=_load_wordlist(args.subdomain_wordlist),
+        checkpoint_every_n=args.checkpoint_every,
+        web_flow=web_flow,
+        run_plugins=args.plugins,
+        progress=progress,
+    )
+
+
+def _merge_extra(into: dict, new: Optional[dict]) -> dict:
+    """Merge one extra_findings dict into another (per-host dicts merge,
+    lists extend, anything else: newest wins)."""
+    for key, val in (new or {}).items():
+        cur = into.get(key)
+        if isinstance(cur, dict) and isinstance(val, dict):
+            cur.update(val)
+        elif isinstance(cur, list) and isinstance(val, list):
+            cur.extend(val)
+        else:
+            into[key] = val
+    return into
+
+
+def _merge_results(base: ScanResult, fresh: ScanResult) -> ScanResult:
+    """Combine a loaded scan with a re-analysis of the same hosts."""
+    base.hosts = fresh.hosts or base.hosts
+    base.extra_findings = _merge_extra(dict(base.extra_findings or {}),
+                                       fresh.extra_findings) or None
+    base.dns_info = fresh.dns_info or base.dns_info
+    base.osint_info = fresh.osint_info or base.osint_info
+    base.netfabric_info = fresh.netfabric_info or base.netfabric_info
+    base.notices = list(base.notices) + list(fresh.notices)
+    base.finished_at = fresh.finished_at
+    return base
+
+
+def _run_auto(args, kwargs: dict, progress_obj) -> Optional[ScanResult]:
+    """--auto: enumerate directly-connected subnets and scan each with the
+    SAME options as a single-target scan (nothing silently dropped)."""
+    import time as _time
+
+    from .discovery.enumerate import format_summary, list_subnets
+    from .safety_kit.safety import Scope, set_active_scope
+    from .safety_kit.shutdown import get_token
+    try:
+        net = list_subnets(max_hosts_per_subnet=args.max_hosts_per_subnet)
+    except Exception as e:  # noqa: BLE001
+        progress_obj.stop()
+        console.print(f"[red]Could not enumerate local subnets:[/red] {_esc(str(e))}")
+        console.print("[dim]Tip: pass an explicit target like 192.168.1.0/24.[/dim]")
+        return None
+    console.print("[bold]Auto-discovered network position:[/bold]")
+    console.print(format_summary(net))
+    if not net.subnets:
+        progress_obj.stop()
+        console.print("[red]No reachable subnets found to scan.[/red]")
+        return None
+    # The declared scope is exactly the subnets we're about to scan.
+    set_active_scope(Scope(networks=[sn.cidr for sn in net.subnets],
+                           strict=args.strict_scope))
+    started = ScanResult.now_iso()
+    t0 = _time.perf_counter()
+    agg = ScanResult(target="auto: " + ", ".join(sn.cidr for sn in net.subnets),
+                     started_at=started, finished_at=started, duration_s=0.0)
+    extra: dict = {}
+    for sn in net.subnets:
+        if get_token().is_set():
+            agg.notices.append({"level": "error", "source": "shutdown",
+                                "message": f"interrupted before scanning {sn.cidr}",
+                                "count": 1})
+            break
+        console.print(f"\n[bold cyan]▶ Scanning {sn.cidr}[/bold cyan] "
+                      f"(iface={_esc(str(sn.interface))}, gw={sn.gateway or '-'})")
+        try:
+            sub = run_scan(sn.cidr, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            console.print(f"[yellow]  scan of {sn.cidr} failed: {_esc(str(e))}[/yellow]")
+            agg.notices.append({"level": "error", "source": "auto",
+                                "message": f"scan of {sn.cidr} failed: {e}", "count": 1})
+            continue
+        agg.hosts.extend(sub.hosts)
+        _merge_extra(extra, sub.extra_findings)
+        agg.dns_info = agg.dns_info or sub.dns_info
+        agg.netfabric_info = agg.netfabric_info or sub.netfabric_info
+        if sub.osint_info:
+            agg.osint_info = {**(agg.osint_info or {}), sn.cidr: sub.osint_info}
+        agg.notices.extend(sub.notices)
+    agg.extra_findings = extra or None
+    agg.finished_at = ScanResult.now_iso()
+    agg.duration_s = round(_time.perf_counter() - t0, 2)
+    return agg
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI parser. Shared by main() and active_checks_for_argv() so
     front-ends classify argv with exactly the rules the CLI uses."""
@@ -869,6 +1114,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "fuzz (SQLi/XSS/SSRF/traversal/open-redirect) + "
                         "OpenAPI/Swagger auto-discovery + session-aware. "
                         "Heavier than --web-fuzz.")
+    p.add_argument("--web-login", metavar="URL",
+                   help="Login form URL for an authenticated --web-appscan.")
+    p.add_argument("--web-login-creds", metavar="USER:PASSWORD",
+                   help="Credentials for --web-login.")
+    p.add_argument("--plugins", action="store_true",
+                   help="Run installed third-party probe plugins (entry point "
+                        "group `explotica.probes`) on matching open ports.")
+    p.add_argument("--web-flow", metavar="FILE",
+                   help="Run a scripted multi-step HTTP flow (JSON: base_url + "
+                        "steps with method/url/data/expect_status/extract). "
+                        "Cookies and rotating anti-CSRF tokens are carried "
+                        "across steps; every step URL must be in scope.")
     p.add_argument("--container-scan", action="store_true",
                    help="Container + K8s scanning: Docker daemon enum, CIS "
                         "Benchmark audit (8 rules per container), Trivy image "
@@ -1082,9 +1339,85 @@ def main(argv: list[str] | None = None) -> int:
         console.print("[red]Need one of: positional `target`, `--from-json PATH`, "
                       "or `--auto`.[/red]")
         return 2
+    problem = resolve_secret_args(args) or _check_prerequisites(args)
+    if problem:
+        console.print(f"[red]{_esc(problem)}[/red]")
+        return 2
 
-    # Progress: when verbose, use a streaming log style so messages don't
-    # collide with INFO logs. Otherwise a single live status line.
+    web_flow = None
+    if getattr(args, "web_flow", None):
+        try:
+            web_flow = json.loads(Path(args.web_flow).read_text(encoding="utf-8"))
+            if not isinstance(web_flow, dict) or not web_flow.get("steps"):
+                raise ValueError("expected an object with a non-empty 'steps' list")
+        except (OSError, ValueError) as e:
+            console.print(f"[red]Could not load --web-flow {_esc(args.web_flow)}:[/red] "
+                          f"{_esc(str(e))}")
+            return 2
+
+    # ── Branch A input: load the scan we'll re-analyse ───────────────────
+    loaded: Optional[ScanResult] = None
+    if args.from_json:
+        try:
+            data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a scan object")
+            loaded = ScanResult.from_dict(data)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            console.print(f"[red]Could not load {_esc(args.from_json)}:[/red] {_esc(str(e))}")
+            return 2
+        console.print(
+            f"[bold]Loaded[/bold] {len(loaded.hosts)} host(s) from "
+            f"[cyan]{_esc(args.from_json)}[/cyan] (target was "
+            f"[cyan]{_esc(loaded.target)}[/cyan])")
+
+    # Port list (live / --auto only; --from-json reuses recorded ports)
+    port_list: list[int] = []
+    if not args.from_json:
+        try:
+            port_list = parse_ports(args.ports)
+        except ValueError as e:
+            console.print(f"[red]Invalid --ports value:[/red] {_esc(str(e))}")
+            return 2
+
+    # ── Phase 62: authorization gate — EVERY branch, BEFORE any spinner
+    # (a prompt drawn under a live display gets garbled) ─────────────────
+    from .safety_kit.safety import classify_args_risk, show_authorization_banner
+    _low, active_checks = classify_args_risk(args)
+    if active_checks:
+        gate_target = (args.target or ("auto-discovered local subnets" if args.auto
+                                       else f"hosts recorded in {args.from_json}"))
+        try:
+            ok = show_authorization_banner(target=gate_target,
+                                           active_checks=active_checks,
+                                           force_yes=args.yes)
+        except Exception as e:  # noqa: BLE001
+            log.error("authorization gate failed: %s", e)
+            ok = False
+        if not ok:
+            console.print("[red]Authorization not confirmed — aborting.[/red]")
+            return 1
+
+    # Checkpoint: never the --json path itself (that's the final result).
+    checkpoint_path = args.checkpoint or (
+        args.json + ".checkpoint.json" if args.json else None)
+    resume_hosts = None
+    resume_completed: Optional[set[str]] = None
+    if args.resume:
+        if not checkpoint_path:
+            console.print("[red]--resume needs --checkpoint PATH or --json PATH.[/red]")
+            return 2
+        from .safety_kit.checkpoint import Checkpoint
+        chk = Checkpoint.load(checkpoint_path)
+        if not chk or not chk.get("in_progress"):
+            console.print(f"[red]No unfinished checkpoint at {_esc(checkpoint_path)}.[/red]")
+            return 2
+        resume_hosts = ScanResult.from_dict(chk).hosts
+        resume_completed = set(chk.get("completed_ips") or ())
+        console.print(f"[bold]Resuming:[/bold] {len(resume_completed)}/"
+                      f"{len(resume_hosts)} host(s) already completed")
+
+    # Progress: when verbose, a streaming log; otherwise one live status line.
     progress_obj = Progress(
         SpinnerColumn(),
         TextColumn("[bold blue]{task.description}"),
@@ -1094,301 +1427,56 @@ def main(argv: list[str] | None = None) -> int:
         console=console,
         transient=False,
     )
-    _reanalysing = bool(args.from_json) and (
-        args.vuln_scan or args.deep or args.use_nmap or args.use_searchsploit
-        or args.rich_intel or args.epss_kev)
+    reanalysing = loaded is not None and _requests_modules(args, web_flow)
     progress_task = progress_obj.add_task(
-        "re-analysing" if args.from_json else "scanning", total=None, detail=""
-    )
-    # --from-json with nothing to re-run is a pure file load — no spinner.
-    if not args.from_json or _reanalysing:
-        progress_obj.start()
-
-    # Defensive cleanup: ensure the spinner stops even if everything below crashes
-    import atexit
-    def _cleanup_progress():
-        try:
-            progress_obj.stop()
-        except Exception:
-            pass
-    atexit.register(_cleanup_progress)
+        "re-analysing" if loaded is not None else "scanning", total=None, detail="")
 
     def progress(msg: str) -> None:
         if args.verbose:
-            console.print(f"  [dim]·[/dim] {msg}")
+            console.print(f"  [dim]·[/dim] {_esc(msg)}")
         else:
-            progress_obj.update(progress_task, detail=msg)
+            progress_obj.update(progress_task, detail=_esc(msg))
 
-    # ── Branch 0: --auto — enumerate then scan each subnet ────────────
-    if args.auto and not args.from_json:
-        from .discovery.enumerate import list_subnets, format_summary
-        from .core.models import ScanResult
-        try:
-            net = list_subnets(max_hosts_per_subnet=args.max_hosts_per_subnet)
-        except Exception as e:
-            progress_obj.stop()
-            console.print(f"[red]Could not enumerate local subnets:[/red] {e}")
-            console.print("[dim]Tip: pass an explicit target like 192.168.1.0/24 "
-                          "instead of --auto.[/dim]")
-            return 2
-        console.print("[bold]Auto-discovered network position:[/bold]")
-        console.print(format_summary(net))
-        if not net.subnets:
-            progress_obj.stop()
-            console.print("[red]No reachable subnets found to scan.[/red]")
-            console.print("[dim]Tip: pass an explicit target like 192.168.1.0/24 "
-                          "instead of --auto.[/dim]")
-            return 2
+    kwargs = _scan_kwargs(args, progress, _udp_evasion, web_flow, port_list)
 
-        try:
-            port_list = parse_ports(args.ports)
-        except ValueError as e:
-            console.print(f"[red]Invalid --ports value:[/red] {e}")
-            return 2
-
-        agg_started = ScanResult.now_iso()
-        import time as _time
-        t0 = _time.perf_counter()
-        all_hosts = []
-        targets_scanned = []
-        for sn in net.subnets:
-            console.print(
-                f"\n[bold cyan]▶ Scanning {sn.cidr}[/bold cyan] "
-                f"(iface={sn.interface}, gw={sn.gateway or '-'})"
-            )
-            try:
-                sub_result = run_scan(
-                    sn.cidr,
-                    use_arp=not args.no_arp,
-                    skip_discovery=args.no_ping,
-                    ports=port_list,
-                    port_timeout=args.port_timeout,
-                    banner_timeout=args.banner_timeout,
-                    host_workers=args.workers,
-                    skip_banners=args.no_banners,
-                    vuln_scan=args.vuln_scan,
-                    deep=args.deep,
-                    use_nmap=args.use_nmap,
-                    auto_fallback=args.auto_fallback,
-                    use_searchsploit=args.use_searchsploit,
-                    rich_intel=args.rich_intel,
-                    epss_kev=args.epss_kev,
-                    unmask=args.unmask,
-                    udp_probe=args.udp_probe,
-                    udp_full=getattr(args, "udp_full", False),
-                    udp_raw=getattr(args, "udp_raw", False),
-                    udp_evasion=_udp_evasion,
-                    web_crawl_enabled=args.web_crawl,
-                    shodan_enabled=args.shodan,
-                    ssh_enum_enabled=args.ssh_enum,
-                    dns_enum_enabled=args.dns_enum,
-                    service_intel_enabled=args.service_intel,
-                    http_audit_enabled=args.http_audit,
-                    osint_enabled=args.osint,
-                    netfabric_enabled=args.netfabric,
-                    async_io=args.async_io,
-                    syn_scan_enabled=args.syn_scan,
-                    nmap_timeout=args.nmap_timeout,
-                    progress=progress,
-                )
-            except KeyboardInterrupt:
-                console.print("[red]Aborted by user.[/red]")
-                return 130
-            except Exception as e:
-                console.print(f"[yellow]  scan of {sn.cidr} failed: {e}[/yellow]")
-                continue
-            all_hosts.extend(sub_result.hosts)
-            targets_scanned.append(sn.cidr)
-            # Mark which subnet each host belongs to using hostname if empty
-            # (small affordance — not perfect but helps cross-subnet reports)
-
-        result = ScanResult(
-            target="auto: " + ", ".join(targets_scanned),
-            started_at=agg_started,
-            finished_at=ScanResult.now_iso(),
-            duration_s=round(_time.perf_counter() - t0, 2),
-            hosts=all_hosts,
-            scanner_version=__version__,
-        )
-
-    # ── Branch A: load from existing JSON, optionally re-enrich ──────
-    elif args.from_json:
-        from .core.models import ScanResult
-        try:
-            data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
-            result = ScanResult.from_dict(data)
-        except (OSError, json.JSONDecodeError, KeyError) as e:
-            console.print(f"[red]Could not load {args.from_json}:[/red] {e}")
-            return 2
-        console.print(
-            f"[bold]Loaded[/bold] {len(result.hosts)} host(s) from "
-            f"[cyan]{args.from_json}[/cyan] (target was [cyan]{result.target}[/cyan])"
-        )
-        # Re-enrich if requested
-        if (args.vuln_scan or args.deep or args.use_nmap or args.use_searchsploit
-                or args.rich_intel or args.epss_kev):
-            from .vulns.epss_kev import enrich_hosts_with_epss_kev
-            from .vulns.nmap_wrap import enrich_host_with_nmap, nmap_available
-            from .scanner import _rich_intel_host
-            from .vulns.searchsploit_wrap import (enrich_host_with_exploits,
-                                            searchsploit_available)
-            from .fingerprint.service_fp import deepen_host
-            from .vulns.vulnscan import enrich_host as vuln_enrich_host
-            for h in result.hosts:
-                if args.deep and h.ports:
-                    progress(f"deep probe {h.ip}…")
-                    deepen_host(h.ip, h.ports)
-                if args.rich_intel and h.ports:
-                    progress(f"rich intel (TLS/HTTP/SMB) {h.ip}…")
-                    _rich_intel_host(h)
-                if args.vuln_scan and h.ports:
-                    progress(f"NVD lookup {h.ip}…")
-                    vuln_enrich_host(h)
-                if args.use_nmap and h.ports and nmap_available():
-                    progress(f"nmap NSE {h.ip}…")
-                    enrich_host_with_nmap(h.ip, h.ports, timeout=args.nmap_timeout)
-                if args.use_searchsploit and h.ports and searchsploit_available():
-                    progress(f"searchsploit {h.ip}…")
-                    enrich_host_with_exploits(h)
-            if args.epss_kev:
-                progress("EPSS+KEV CVE prioritization…")
-                try:
-                    enrich_hosts_with_epss_kev(result.hosts)
-                except Exception as e:
-                    log.warning("EPSS/KEV enrichment failed: %s", e)
-    # ── Branch B: live scan ───────────────────────────────────────────
-    else:
-        try:
-            ports = parse_ports(args.ports)
-        except ValueError as e:
-            console.print(f"[red]Invalid --ports value:[/red] {e}")
-            return 2
-
-        # ── Phase 62: authorization gate for active checks ───────────
-        from .safety_kit.safety import classify_args_risk, show_authorization_banner
-        _low, active_checks = classify_args_risk(args)
-        if active_checks:
-            try:
-                ok = show_authorization_banner(
-                    target=args.target,
-                    active_checks=active_checks,
-                    force_yes=args.yes,
-                )
-            except Exception as e:
-                log.error("authorization gate failed: %s", e)
-                ok = False
-            if not ok:
-                console.print("[red]Authorization not confirmed — aborting.[/red]")
-                return 1
-
-        console.print(
-            f"[bold]Explotica[/bold] scanning [cyan]{args.target}[/cyan] "
-            f"({len(ports)} port(s), workers={args.workers})"
-        )
-
-        try:
-            result = run_scan(
-                args.target,
-                use_arp=not args.no_arp,
-                skip_discovery=args.no_ping,
-                ports=ports,
-                port_timeout=args.port_timeout,
-                banner_timeout=args.banner_timeout,
-                host_workers=args.workers,
-                skip_banners=args.no_banners,
-                vuln_scan=args.vuln_scan,
-                deep=args.deep,
-                use_nmap=args.use_nmap,
-                auto_fallback=args.auto_fallback,
-                use_searchsploit=args.use_searchsploit,
-                rich_intel=args.rich_intel,
-                epss_kev=args.epss_kev,
-                unmask=args.unmask,
-                udp_probe=args.udp_probe,
-                udp_full=getattr(args, "udp_full", False),
-                udp_raw=getattr(args, "udp_raw", False),
-                udp_evasion=_udp_evasion,
-                web_crawl_enabled=args.web_crawl,
-                shodan_enabled=args.shodan,
-                ssh_enum_enabled=args.ssh_enum,
-                dns_enum_enabled=args.dns_enum,
-                service_intel_enabled=args.service_intel,
-                http_audit_enabled=args.http_audit,
-                osint_enabled=args.osint,
-                netfabric_enabled=args.netfabric,
-                async_io=args.async_io,
-                syn_scan_enabled=args.syn_scan,
-                honeypot_check=args.honeypot_check,
-                web_security_check=args.web_security,
-                ics_check=args.ics,
-                prioritize_scores=args.prioritize,
-                check_default_creds=args.check_default_creds,
-                check_takeover=args.check_takeover,
-                check_cloud=bool(args.check_cloud),
-                cloud_keyword=args.check_cloud,
-                ad_enum_domain=args.ad_enum,
-                asrep_roast=args.asrep_roast,
-                ad_credentials=_parse_ad_creds(args),
-                bloodhound_collect=args.bloodhound,
-                adcs_audit=args.adcs_audit,
-                ticket_risk=args.ticket_risk,
-                smtp_audit=args.smtp_audit,
-                os_fp_db=args.os_fp_db,
-                verify_cve_probes=args.verify_cves,
-                credentialed_scan_enabled=bool(args.ssh_creds),
-                ssh_credentials=_parse_ssh_creds(args.ssh_creds, args.ssh_key)
-                                  if args.ssh_creds else None,
-                winrm_credentialed=bool(args.winrm_creds),
-                winrm_credentials=_parse_winrm_creds(args.winrm_creds,
-                                                      args.winrm_transport)
-                                    if args.winrm_creds else None,
-                compliance_frameworks=(args.compliance.split(",")
-                                       if args.compliance else None),
-                verify_cves_v2=args.verify_cves_v2,
-                web_fuzz_enabled=args.web_fuzz,
-                sqli_time_based=args.sqli_time,
-                jwt_crack=args.jwt_crack,
-                graphql_audit=args.graphql_audit,
-                dom_xss=args.dom_xss,
-                idor_passive=args.idor_test,
-                nmap_timeout=args.nmap_timeout,
-                # Phase 56 state filtering
-                include_closed=not args.open_only,
-                include_filtered=not args.open_only and not args.exclude_filtered,
-                # ── Phase 61: new module wiring ────────────────────────
-                db_fingerprint_enabled=args.db_fingerprint,
-                db_credentials=_resolve_db_credentials(args),
-                snmp_inventory_enabled=args.snmp_inventory,
-                snmp_creds={"version": "2c",
-                              "community": args.snmp_community},
-                web_appscan_enabled=args.web_appscan,
-                container_scan_enabled=args.container_scan,
-                kube_token=args.kube_token,
-                subdomain_enum_enabled=args.subdomain_enum,
-                subdomain_wordlist=_load_wordlist(args.subdomain_wordlist),
-                # Phase 63: checkpoint defaults to --json path
-                checkpoint_path=(args.checkpoint or
-                                   getattr(args, "json", None)),
-                checkpoint_every_n=args.checkpoint_every,
-                progress=progress,
-            )
-        except NotImplementedError as e:
-            console.print(f"[yellow]Orchestrator not implemented yet:[/yellow] {e}")
-            return 3
-        except KeyboardInterrupt:
-            console.print("[red]Aborted by user.[/red]")
-            return 130
-        except PermissionError as e:
-            console.print(f"[red]Permission denied:[/red] {e}\n"
-                          "On Windows, ARP needs Administrator + Npcap installed.")
-            return 1
-
-    # Stop the progress bar before printing the final table so they don't
-    # collide on the same TTY rows.
+    from .safety_kit.shutdown import scan_session
     try:
-        progress_obj.stop()
-    except Exception:
-        pass
+        with scan_session():
+            if loaded is None or reanalysing:
+                progress_obj.start()
+            try:
+                if args.auto and not args.from_json:
+                    result = _run_auto(args, kwargs, progress_obj)
+                    if result is None:
+                        return 2
+                elif loaded is not None:
+                    result = loaded
+                    if reanalysing:
+                        fresh = run_scan(loaded.target, existing_hosts=loaded.hosts,
+                                         ports_known=True, **kwargs)
+                        result = _merge_results(loaded, fresh)
+                else:
+                    console.print(
+                        f"[bold]Explotica[/bold] scanning [cyan]{_esc(args.target)}[/cyan] "
+                        f"({len(port_list)} port(s), workers={args.workers})")
+                    result = run_scan(args.target, existing_hosts=resume_hosts,
+                                      completed_ips=resume_completed,
+                                      checkpoint_path=checkpoint_path, **kwargs)
+            finally:
+                try:
+                    progress_obj.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+    except NotImplementedError as e:
+        console.print(f"[yellow]Orchestrator not implemented yet:[/yellow] {_esc(str(e))}")
+        return 3
+    except KeyboardInterrupt:
+        console.print("[red]Aborted by user.[/red]")
+        return 130
+    except PermissionError as e:
+        console.print(f"[red]Permission denied:[/red] {_esc(str(e))}\n"
+                      "On Windows, ARP needs Administrator + Npcap installed.")
+        return 1
 
     # Persist results FIRST. Everything below renders attacker-influenced
     # data to a terminal; a failure there must never cost a finished scan.
@@ -1396,6 +1484,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         try:
             json_written = _write_json(result, args.json)
+            # The final result is safely on disk: the checkpoint has served
+            # its purpose — unless the scan was interrupted (keep it for
+            # --resume).
+            if (checkpoint_path and checkpoint_path != args.json
+                    and not any(n.get("source") == "shutdown" for n in result.notices)):
+                Path(checkpoint_path).unlink(missing_ok=True)
         except OSError as e:
             console.print(f"[red]Could not write JSON to {_esc(str(args.json))}:[/red] "
                           f"{_esc(str(e))}")
@@ -1470,6 +1564,58 @@ def _exit_code(result: ScanResult, render_ok: bool) -> int:
 
 def _has_vuln_data(result: ScanResult) -> bool:
     return any(p.cves or p.exploits for h in result.hosts for p in h.ports)
+
+
+# extra_findings keys that _render_summary prints in detail.
+_DETAILED_FINDINGS = frozenset({
+    "ics", "default_creds", "smtp_audit", "takeover", "cloud_assets", "ad_enum",
+    "asrep_roast", "bloodhound", "adcs_audit", "ticket_risk", "web_advanced",
+    "honeypot_indicators", "web_security", "prioritization",
+})
+_FINDING_LABELS = {
+    "verified_cves": "CVE verification probes",
+    "verified_cves_v2": "Extended CVE verification",
+    "web_fuzz": "Web fuzzing",
+    "web_appscan": "Web app scanner",
+    "web_flow": "Scripted web flow",
+    "container_scan": "Container / K8s",
+    "db_fingerprint": "Database fingerprinting",
+    "snmp_inventory": "SNMP inventory",
+    "credentialed": "Credentialed SSH",
+    "winrm_credentialed": "Credentialed WinRM",
+    "compliance": "Compliance",
+    "subdomain_enum": "Subdomain enumeration",
+    "os_fingerprints": "OS fingerprinting",
+    "risk_summary": "EPSS/KEV risk summary",
+    "plugins": "Probe plugins",
+}
+
+
+def _describe(value) -> str:
+    if isinstance(value, dict):
+        if value.get("completed") is not None and "steps" in value:   # web flow
+            ok = sum(1 for st in value.get("steps", []) if st.get("ok"))
+            return f"{ok}/{len(value.get('steps', []))} step(s) ok"
+        return f"{len(value)} entr{'y' if len(value) == 1 else 'ies'}"
+    if isinstance(value, list):
+        return f"{len(value)} item(s)"
+    return str(value)[:60]
+
+
+def _render_other_findings(args, result: ScanResult) -> None:
+    """One line per module result the detailed summary doesn't cover, so no
+    computed finding is invisible on the console."""
+    ef = result.extra_findings or {}
+    rest = [k for k in ef if k not in _DETAILED_FINDINGS and ef[k]]
+    if not rest:
+        return
+    console.print("[bold]Other module results:[/bold]")
+    for k in rest:
+        label = _FINDING_LABELS.get(k, k.replace("_", " "))
+        console.print(f"  • {_esc(label)}: {_esc(_describe(ef[k]))}")
+    if not args.json and not args.report_html:
+        console.print("[yellow]  Details are only in memory — re-run with --json PATH "
+                      "or --report-html PATH to keep them.[/yellow]")
 
 
 def _render_notices(result: ScanResult) -> None:
@@ -1755,6 +1901,7 @@ def _render_summary(args, result: ScanResult) -> None:
                     f"(score {tp[0]['score']:.0f}/100, {tp[0]['bucket']})"
                 )
 
+    _render_other_findings(args, result)
     _render_notices(result)
 
 

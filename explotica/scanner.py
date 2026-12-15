@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 
 from . import __version__
-from .fingerprint.banners import grab_banner, grab_banner_full
+from .fingerprint.banners import grab_banner_full
 from .discovery.discovery import (arp_scan, assume_up_hosts, expand_targets,
                                   icmp_sweep, resolve_hostname)
 from .core.models import Host, Port, ScanResult
@@ -23,16 +23,14 @@ from .vulns.epss_kev import enrich_hosts_with_epss_kev
 from .enrich.http_audit import audit_http
 from .enrich.http_scan import scan_http
 from .discovery.netfabric import dhcp_discover, traceroute_many
-from .vulns.nmap_wrap import (enrich_host_with_nmap, enrich_hosts_with_nmap,
+from .vulns.nmap_wrap import (enrich_hosts_with_nmap,
                          nmap_available)
 from .enrich.osint import run_osint
 from .fingerprint.protocol_probes import unmask_port, unmask_ports
 from .vulns.searchsploit_wrap import (enrich_host_with_exploits,
                                 searchsploit_available)
-from .fingerprint.service_probes_v2 import (probe_service, probe_udp_ntp,
-                                 SERVICE_PROBES)
+from .fingerprint.service_probes_v2 import (probe_service, SERVICE_PROBES)
 from .enrich.shodan_lite import enrich_hosts_with_shodan
-from .fingerprint.service_fp_db import match_response as fpdb_match
 from .enrich.smb_scan import scan_smb
 from .enrich.ssh_enum import enum_ssh
 from .discovery.syn_scan import syn_scan, syn_scan_available
@@ -40,7 +38,7 @@ from .enrich.tls_scan import scan_tls
 from .discovery import udp_scan
 from .enrich.web_crawler import crawl as web_crawl
 from .fingerprint.oui import lookup as oui_lookup
-from .discovery.ports import TOP_100_PORTS, scan_ports
+from .discovery.ports import scan_ports
 from .fingerprint.service_fp import deepen_host
 from .vulns.vulnscan import enrich_host as vuln_enrich_host
 
@@ -270,7 +268,7 @@ def _rich_intel_host(host: Host) -> None:
 
     # Phase 57: dispatch via unified port_classifier — handles content-based
     # identification, so HTTPS on port 31337 still gets the right enrichment.
-    from .core.port_classifier import is_https, is_http, is_smb
+    from .core.port_classifier import is_http, is_https, is_smb, is_tls
 
     def enrich_port(p: Port) -> None:
         try:
@@ -293,6 +291,11 @@ def _rich_intel_host(host: Host) -> None:
                 smb = scan_smb(host.ip, p.number, timeout=3.0)
                 if smb:
                     p.smb_info = smb
+            elif is_tls(p):
+                # IMAPS / LDAPS / SMTPS / … — certificate + cipher analysis
+                tls = scan_tls(host.ip, p.number, timeout=3.0)
+                if tls:
+                    p.tls_info = tls
         except Exception as e:
             log.debug("rich-intel %s:%d failed: %s", host.ip, p.number, e)
 
@@ -497,98 +500,134 @@ def run_scan(
     # Phase 63: production safety
     checkpoint_path: Optional[str] = None,   # write partial JSON every N hosts
     checkpoint_every_n: int = 10,
+    # Phase 76: one orchestrator for live scans, --from-json re-analysis and
+    # --resume. existing_hosts skips discovery; ports_known skips the port
+    # scan for those hosts; completed_ips are kept as-is (already finished).
+    existing_hosts: Optional[list[Host]] = None,
+    ports_known: bool = False,
+    completed_ips: Optional[set[str]] = None,
+    web_flow: Optional[dict] = None,        # scripted multi-step HTTP flow
+    run_plugins: bool = False,              # installed explotica.probes plugins
     progress: ProgressCb = None,
 ) -> ScanResult:
     """Run a full scan and return a ScanResult.
 
     Concurrency model: each host's enrich → port-scan → banner pipeline runs
     sequentially within one worker thread; multiple hosts run in parallel.
-    Tunable via host_workers.
+    Target-level phases (nmap, NVD, EPSS, modules) run after all hosts.
+
+    Every phase checks the shutdown token first, so Ctrl+C stops the scan
+    promptly and returns a PARTIAL result (with a "shutdown" notice) that the
+    caller saves normally. Every failed phase becomes an operator notice
+    instead of a silent log line.
     """
-    # Phase 63: extra_findings declared up front so checkpoint mid-scan
-    # captures the same mutable reference that downstream code populates.
+    from .core import notices as _notices
+    from .safety_kit.checkpoint import Checkpoint
+    from .safety_kit.safety import get_active_scope, safe_to_run
+    from .safety_kit.shutdown import get_token
+
+    _notices.reset()
+    token = get_token()
     extra_findings: dict = {}
     started_iso = ScanResult.now_iso()
     t0 = time.perf_counter()
+    skipped_phases: list[str] = []
 
-    # ── Phase 1: discovery ──────────────────────────────────────────────
-    hosts = _discover(target, use_arp, discover_timeout, progress,
-                      skip_discovery=skip_discovery)
-    if progress:
-        progress(f"Found {len(hosts)} live host(s); enriching…")
+    def stopping() -> bool:
+        return token.is_set()
 
-    if not hosts:
+    def note(source: str, message: str, level: str = "warning",
+             target_ip: Optional[str] = None) -> None:
+        _notices.add_notice(source, message, level, target=target_ip)
+
+    def result(hosts_: list[Host], **extra) -> ScanResult:
         return ScanResult(
-            target=target,
-            started_at=started_iso,
+            target=target, started_at=started_iso,
             finished_at=ScanResult.now_iso(),
             duration_s=round(time.perf_counter() - t0, 2),
-            hosts=[],
-            scanner_version=__version__,
-        )
+            hosts=hosts_, scanner_version=__version__,
+            extra_findings=extra_findings or None,
+            notices=_notices.drain(), **extra)
 
-    # ── Phase 2-pre: stateless SYN scan (when --syn-scan and we can) ────
+    # ── Safe-mode: defense in depth for library callers. The CLI already
+    # cleared these flags; `x = x and allowed(..)` only notes requested ones.
+    allowed = safe_to_run
+    syn_scan_enabled = syn_scan_enabled and allowed("syn_scan")
+    use_nmap = use_nmap and allowed("use_nmap")
+    auto_fallback = auto_fallback and allowed("auto_fallback")
+    if udp_evasion is not None and not allowed("udp_decoys"):
+        udp_evasion = None
+    ics_check = ics_check and allowed("ics")
+    check_default_creds = check_default_creds and allowed("check_default_creds")
+    check_takeover = check_takeover and allowed("check_takeover")
+    smtp_audit = smtp_audit and allowed("smtp_audit")
+    asrep_roast = asrep_roast and allowed("asrep_roast")
+    verify_cve_probes = verify_cve_probes and allowed("verify_cves")
+    verify_cves_v2 = verify_cves_v2 and allowed("verify_cves_v2")
+    credentialed_scan_enabled = credentialed_scan_enabled and allowed("ssh_creds")
+    winrm_credentialed = winrm_credentialed and allowed("winrm_creds")
+    db_fingerprint_enabled = db_fingerprint_enabled and allowed("db_fingerprint")
+    web_fuzz_enabled = web_fuzz_enabled and allowed("web_fuzz")
+    web_appscan_enabled = web_appscan_enabled and allowed("web_appscan")
+    sqli_time_based = sqli_time_based and allowed("sqli_time")
+    jwt_crack = jwt_crack and allowed("jwt_crack")
+    graphql_audit = graphql_audit and allowed("graphql_audit")
+    dom_xss = dom_xss and allowed("dom_xss")
+    if web_flow and not allowed("web_flow"):
+        web_flow = None
+
+    # ── Phase 1: discovery (or the hosts we were handed) ────────────────
+    if existing_hosts is not None:
+        hosts = list(existing_hosts)
+    else:
+        hosts = _discover(target, use_arp, discover_timeout, progress,
+                          skip_discovery=skip_discovery)
+
+    # Scope: never probe a host outside the declared target. (Scope.permits
+    # records each violation as an operator notice.)
+    scope = get_active_scope()
+    if scope is not None and not scope.is_empty():
+        hosts = [h for h in hosts if scope.permits(h.ip)]
+
+    if progress:
+        progress(f"Found {len(hosts)} live host(s); enriching…")
+    if not hosts:
+        return result([])
+
+    completed: set[str] = set(completed_ips or ()) & {h.ip for h in hosts}
+    to_scan = [h for h in hosts if h.ip not in completed]
+    fresh = [] if ports_known else list(to_scan)
+
+    # ── Phase 2-pre: stateless SYN scan ─────────────────────────────────
     syn_results: dict[str, list[int]] = {}
-    if syn_scan_enabled and hosts and ports:
-        # Phase 63: safe-mode gates SYN scan (raw sockets are IDS-visible)
-        from .safety_kit.safety import safe_to_run as _gate
-        if not _gate("syn_scan"):
-            log.info("syn_scan skipped (safe-mode)")
-            syn_scan_enabled = False
-    if syn_scan_enabled and hosts and ports:
+    if syn_scan_enabled and fresh and ports and not stopping():
         if syn_scan_available():
             if progress:
-                progress(f"stateless SYN scan: {len(hosts)} hosts × {len(ports)} ports…")
+                progress(f"stateless SYN scan: {len(fresh)} hosts × {len(ports)} ports…")
             try:
                 syn_results = syn_scan(
-                    [h.ip for h in hosts], ports,
-                    timeout=4.0,
-                    rate_pps=5000 if host_workers >= 128 else 2000,
-                    retries=1,
-                )
-                if syn_results:
-                    # Phase 57: SYN scan only tells us "open or not".
-                    # No service identification here — that comes from the
-                    # banner-grab pass later. We do NOT stamp an IANA-guess
-                    # service at scan time; that would defeat Phase 56's
-                    # iana_guess honesty contract.
-                    from .core.models import Port
-                    for h in hosts:
-                        open_ports = syn_results.get(h.ip, [])
-                        h.ports = [
-                            Port(
-                                number=p,
-                                protocol="tcp",
-                                state="open",
-                                state_reason="SYN-ACK received",
-                            )
-                            for p in open_ports
-                        ]
-                    if progress:
-                        total = sum(len(h.ports) for h in hosts)
-                        progress(f"SYN scan found {total} open port(s)")
-            except Exception as e:
+                    [h.ip for h in fresh], ports, timeout=4.0,
+                    rate_pps=5000 if host_workers >= 128 else 2000, retries=1)
+                for h in fresh:
+                    h.ports = [Port(number=pn, protocol="tcp", state="open",
+                                    state_reason="SYN-ACK received")
+                               for pn in syn_results.get(h.ip, [])]
+            except Exception as e:  # noqa: BLE001
                 log.warning("SYN scan failed (%s) — falling back to TCP connect", e)
+                note("syn_scan", f"SYN scan failed ({e}); used TCP connect instead")
                 syn_results = {}
         else:
-            log.warning("--syn-scan requested but raw sockets unavailable "
-                        "(need root + scapy). Falling back to TCP connect.")
+            note("syn_scan", "raw sockets unavailable (need root/Administrator + "
+                 "scapy/Npcap); used TCP connect instead")
 
-    # ── Phase 2a: async I/O port + banner pre-pass (when --async-io) ─────
-    # Single event loop scans ALL hosts × ALL ports + banners in one go.
-    # The thread-based per-host pipeline below then skips port_scan +
-    # banner_grab when this populated the data.
-    # Phase 57: aio.run_async_scan now returns list[Port] (state-aware),
-    # not list[int]. The result tuple is (probed_ports, banners_by_number).
-    async_results: dict[str, tuple[list[Port], dict[int, str]]] = {}
-    if async_io and hosts and ports:
+    # ── Phase 2a: async I/O port + banner pre-pass ──────────────────────
+    async_results: dict = {}
+    if async_io and fresh and ports and not stopping():
         if progress:
-            progress(f"async I/O: {len(hosts)} hosts × {len(ports)} ports in "
-                     "one event loop…")
+            progress(f"async I/O: {len(fresh)} hosts × {len(ports)} ports in one event loop…")
         try:
-            ports_to_use = ports
             async_results = run_async_scan(
-                [h.ip for h in hosts], ports_to_use,
+                [h.ip for h in fresh], ports,
                 use_uvloop=True,
                 port_timeout=port_timeout,
                 banner_timeout=banner_timeout if not skip_banners else 0,
@@ -596,97 +635,86 @@ def run_scan(
                 host_concurrency=min(host_workers * 2, 64),
                 port_concurrency=2000 if host_workers >= 128 else 1000,
             )
-            # Phase 57: merge async-discovered ports with SYN results. The
-            # async scan now returns full Port objects with state, banner,
-            # state_reason — no need to re-stamp port→service guesses here.
             from .fingerprint.banners import _identify_protocol
-            for h in hosts:
-                probed_ports, banner_map = async_results.get(h.ip, ([], {}))
-                by_num: dict[int, Port] = {p.number: p for p in probed_ports}
-                # Union with SYN-found open ports (in case async missed some)
-                if syn_results:
-                    for sp in syn_results.get(h.ip, []):
-                        if sp not in by_num:
-                            by_num[sp] = Port(
-                                number=sp, protocol="tcp", state="open",
-                                state_reason="SYN-ACK (no TCP-connect confirm)",
-                            )
-                # Apply banner content classification where available
+            for h in fresh:
+                probed, banner_map = async_results.get(h.ip, ([], {}))
+                by_num: dict[int, Port] = {pp.number: pp for pp in probed}
+                for sp in syn_results.get(h.ip, []):
+                    by_num.setdefault(sp, Port(
+                        number=sp, protocol="tcp", state="open",
+                        state_reason="SYN-ACK (no TCP-connect confirm)"))
                 for num, port in by_num.items():
                     b = banner_map.get(num)
-                    if b:
-                        port.banner = b
-                        # Best-effort content-based service identification
-                        try:
-                            svc, prod, ver = _identify_protocol(b.encode("utf-8",
-                                                                          "ignore"))
-                            if svc:
-                                port.service = svc
-                                port.iana_guess = False
-                            if prod and not port.product_name:
-                                port.product_name = prod
-                            if ver and not port.product_version:
-                                port.product_version = ver
-                        except Exception:
-                            pass
-                h.ports = sorted(by_num.values(), key=lambda p: p.number)
-            if progress:
-                total_open = sum(len(h.ports) for h in hosts)
-                progress(f"async I/O complete: {total_open} open port(s) across "
-                         f"{len(hosts)} host(s)")
-        except Exception as e:
+                    if not b:
+                        continue
+                    port.banner = b
+                    try:
+                        svc, prod, ver = _identify_protocol(b.encode("utf-8", "ignore"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if svc:
+                        port.service, port.iana_guess = svc, False
+                    if prod and not port.product_name:
+                        port.product_name = prod
+                    if ver and not port.product_version:
+                        port.product_version = ver
+                # --open-only / --exclude-filtered apply to the async path too
+                h.ports = sorted(
+                    (pp for pp in by_num.values()
+                     if pp.state == "open"
+                     or (pp.state == "closed" and include_closed)
+                     or (pp.state not in ("open", "closed") and include_filtered)),
+                    key=lambda pp: pp.number)
+        except Exception as e:  # noqa: BLE001
             log.warning("async I/O failed (%s) — falling back to thread-based", e)
+            note("async_io", f"async engine failed ({e}); used thread-based scan")
             async_results = {}
 
-    # ── Phase 2: per-host pipeline (parallel across hosts) ──────────────
     if use_nmap and not nmap_available():
-        log.warning("--use-nmap requested but `nmap` binary not on PATH; skipping.")
+        note("use_nmap", "nmap not on PATH — nmap NSE scripts skipped", "error")
         use_nmap = False
+    auto_nmap_fallback = auto_fallback and vuln_scan and not use_nmap
+    if auto_nmap_fallback and not nmap_available():
+        note("auto_fallback", "nmap not on PATH — fallback fingerprinting skipped")
+        auto_nmap_fallback = False
+    if use_searchsploit and not searchsploit_available():
+        note("use_searchsploit", "searchsploit not on PATH (apt install exploitdb) — "
+             "exploit lookup skipped", "error")
+        use_searchsploit = False
 
-    # Auto-fallback is OPT-IN now (--auto-fallback flag). When enabled,
-    # ports without a parsed product/version get handed to nmap NSE. Disabled
-    # by default because nmap is slow and a /24 can spawn 60+ nmap processes.
-    auto_nmap_fallback = (
-        auto_fallback and vuln_scan and nmap_available() and not use_nmap
-    )
-
-    # When async_io OR syn_scan ran, ports are already populated.
     async_populated = bool(async_results) or bool(syn_results)
 
-    def pipeline(h: Host) -> Host:
-        """Per-host pipeline. Discovery + ports + banners are sequential
-        (downstream phases need the data). Enrichment phases that are
-        INDEPENDENT of each other run in parallel via a sub-pool.
-
-        Nmap runs ONCE for all hosts after this loop (post-pipeline phase).
-        """
+    # ── Phase 2: per-host pipeline (parallel across hosts) ──────────────
+    def pipeline(h: Host) -> bool:
+        """Returns True when the host's pipeline ran to completion."""
+        if stopping():
+            return False
         try:
-            # ── Sequential prelude (each step depends on the previous) ──
-            _enrich(h)
-            if not async_populated:
-                _scan_host_ports(h, ports or [], port_timeout,
-                                 include_closed=include_closed,
-                                 include_filtered=include_filtered)
-                if not skip_banners and h.ports:
-                    _grab_host_banners(h, banner_timeout, workers=16)
-            if deep and h.ports:
-                deepen_host(h.ip, h.ports, workers=8)
+            if not ports_known:
+                _enrich(h)
+                if not async_populated:
+                    _scan_host_ports(h, ports or [], port_timeout,
+                                     include_closed=include_closed,
+                                     include_filtered=include_filtered)
+                    if not skip_banners and h.open_ports():
+                        _grab_host_banners(h, banner_timeout, workers=16)
+            if stopping():
+                return False
+            has_open = bool(h.open_ports())
+            if deep and has_open:
+                deepen_host(h.ip, h.open_ports(), workers=8)
 
-            # ── Parallel enrichment phases (independent of each other) ──
-            # Note: http_audit reads p.crawl_info, so it must run AFTER
-            # web_crawl. We split into two waves:
-            #   Wave A: everything except http_audit
-            #   Wave B: http_audit (only after wave A completes)
-            if h.ports:
-                wave_a: list = []
+            # Wave A (independent). UDP runs even with no open TCP port —
+            # UDP-only devices (SNMP/IPMI/DNS) behind a TCP-deny firewall
+            # are exactly what it's for.
+            wave_a: list = []
+            if udp_probe:
+                wave_a.append(("udp_probe", lambda: _udp_probe_host(
+                    h, full_range=udp_full, prefer_raw=udp_raw,
+                    evasion=udp_evasion)))
+            if has_open:
                 if unmask:
                     wave_a.append(("unmask", lambda: _unmask_host(h)))
-                if udp_probe:
-                    wave_a.append(("udp",
-                                    lambda: _udp_probe_host(
-                                        h, full_range=udp_full,
-                                        prefer_raw=udp_raw,
-                                        evasion=udp_evasion)))
                 if rich_intel:
                     wave_a.append(("rich_intel", lambda: _rich_intel_host(h)))
                 if ssh_enum_enabled:
@@ -694,620 +722,619 @@ def run_scan(
                 if web_crawl_enabled:
                     wave_a.append(("web_crawl", lambda: _web_crawl_host(h)))
                 if service_intel_enabled:
-                    wave_a.append(("service_intel",
-                                    lambda: _service_intel_host(h)))
-                if wave_a:
-                    with ThreadPoolExecutor(
-                        max_workers=min(8, len(wave_a))
-                    ) as sub_pool:
-                        futs = [sub_pool.submit(fn) for _, fn in wave_a]
-                        for i, f in enumerate(futs):
-                            try:
-                                f.result()
-                            except Exception as e:
-                                log.debug("wave-A %s %s failed: %s",
-                                          wave_a[i][0], h.ip, e)
-                # Wave B: http_audit — now has crawl_info available
-                if http_audit_enabled:
-                    try:
-                        _http_audit_host(h)
-                    except Exception as e:
-                        log.debug("http_audit %s failed: %s", h.ip, e)
-
-            # ── Vuln scan runs AFTER enrichment (needs fingerprints) ────
-            if vuln_scan and h.ports:
-                vuln_enrich_host(h)
-        except Exception as e:  # one bad host shouldn't kill the scan
+                    wave_a.append(("service_intel", lambda: _service_intel_host(h)))
+            if wave_a and not stopping():
+                with ThreadPoolExecutor(max_workers=min(8, len(wave_a))) as sub:
+                    futs = [(name, sub.submit(fn)) for name, fn in wave_a]
+                    for name, f in futs:
+                        try:
+                            f.result()
+                        except Exception as e:  # noqa: BLE001
+                            log.debug("wave-A %s %s failed: %s", name, h.ip, e)
+                            note(name, f"failed on some hosts: {e}", "error", h.ip)
+            # Wave B: http_audit reads crawl_info, so it runs after wave A.
+            if http_audit_enabled and has_open and not stopping():
+                _http_audit_host(h)
+            return not stopping()
+        except Exception as e:  # noqa: BLE001 — one bad host can't kill the scan
             log.warning("pipeline failed for %s: %s", h.ip, e)
-        return h
+            note("pipeline", f"host pipeline failed: {e}", "error", h.ip)
+            return False
 
-    # Check searchsploit availability once
-    if use_searchsploit and not searchsploit_available():
-        log.warning("--use-searchsploit requested but `searchsploit` not "
-                    "on PATH; skipping. (Install: apt install exploitdb)")
-        use_searchsploit = False
+    checkpoint = Checkpoint(checkpoint_path, every_n_hosts=checkpoint_every_n,
+                            preserve_existing=not completed)
 
-    # Phase 63: checkpoint + shutdown integration
-    from .safety_kit.checkpoint import Checkpoint
-    from .safety_kit.shutdown import get_token as _get_shutdown
-    _shutdown = _get_shutdown()
-    _checkpoint = Checkpoint(checkpoint_path,
-                               every_n_hosts=checkpoint_every_n)
+    def checkpoint_data() -> dict:
+        return {
+            "target": target, "started_at": started_iso, "in_progress": True,
+            "scanner_version": __version__,
+            "completed_ips": sorted(completed),
+            "hosts_completed": len(completed), "hosts_total": len(hosts),
+            "hosts": [h.to_dict() for h in hosts],
+            "extra_findings": extra_findings,
+        }
 
-    completed = 0
-    with ThreadPoolExecutor(max_workers=host_workers) as pool:
-        futures = {pool.submit(pipeline, h): h for h in hosts}
+    done = len(hosts) - len(to_scan)
+    pool = ThreadPoolExecutor(max_workers=max(1, host_workers))
+    try:
+        futures = {pool.submit(pipeline, h): h for h in to_scan}
         for f in as_completed(futures):
-            completed += 1
+            h = futures[f]
+            done += 1
             try:
-                h = f.result()
-            except Exception as e:
-                # Phase 63: per-host failure shouldn't kill the whole scan
-                log.warning("pipeline error on host: %s", e)
-                continue
+                if f.result():
+                    completed.add(h.ip)
+            except Exception as e:  # noqa: BLE001
+                note("pipeline", f"host pipeline failed: {e}", "error", h.ip)
             if progress:
-                progress(
-                    f"[{completed}/{len(hosts)}] {h.ip} "
-                    f"— {len(h.ports)} open port(s)"
-                )
-            # Phase 63: checkpoint partial scan every N hosts
-            if _checkpoint.enabled:
-                _checkpoint.update({
-                    "target": target,
-                    "started_at": started_iso,
-                    "in_progress": True,
-                    "hosts_completed": completed,
-                    "hosts_total": len(hosts),
-                    "hosts": [h.to_dict() for h in hosts],
-                    "extra_findings": extra_findings,
-                })
-            # Phase 63: respect graceful shutdown — stop spawning new work
-            if _shutdown.is_set():
-                log.warning("shutdown requested mid-scan — finishing batch")
+                progress(f"[{done}/{len(hosts)}] {h.ip} — "
+                         f"{len(h.open_ports())} open port(s)")
+            checkpoint.update(checkpoint_data)
+            if stopping():
+                # Drop queued hosts; a plain `break` inside `with` would
+                # still run every submitted host via shutdown(wait=True).
+                pool.shutdown(wait=False, cancel_futures=True)
                 break
+    finally:
+        pool.shutdown(wait=True, cancel_futures=stopping())
 
-    # ── Phase 3: ONE-SHOT nmap (after all hosts done) ───────────────────
-    # Either --use-nmap (run on ALL open ports) or --auto-fallback (run on
-    # ports without a fingerprinted product). Either way, ONE nmap invocation.
-    if use_nmap and hosts:
-        if progress:
-            progress(f"nmap one-shot on {len([h for h in hosts if h.ports])} host(s)…")
-        enrich_hosts_with_nmap(hosts, timeout=nmap_timeout)
-    elif auto_nmap_fallback and hosts:
-        # Build per-host port list of just the unfingerprinted ports
-        per_host: dict[str, list[int]] = {}
-        for h in hosts:
-            # Phase 56: only nmap-probe OPEN ports (closed/filtered would waste time)
-            ufp = [p.number for p in h.open_ports() if not p.product_name]
-            if ufp:
-                per_host[h.ip] = ufp
-        if per_host:
-            if progress:
-                total_ports = sum(len(v) for v in per_host.values())
-                progress(
-                    f"nmap fallback one-shot: {len(per_host)} host(s), "
-                    f"{total_ports} unfingerprinted port(s)…"
-                )
-            # Pass only hosts with unfingerprinted ports
-            fallback_hosts = [h for h in hosts if h.ip in per_host]
-            enrich_hosts_with_nmap(
-                fallback_hosts, ports_per_host=per_host, timeout=nmap_timeout
-            )
+    def phase(name: str, enabled, fn) -> None:
+        """Run one target-level phase unless stopping; failures → notices."""
+        if not enabled:
+            return
+        if stopping():
+            skipped_phases.append(name)
+            return
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s failed: %s", name, e)
+            note(name, f"failed: {e}", "error")
 
-    # ── Phase 4: searchsploit (after nmap so we have richest fingerprints) ─
-    if use_searchsploit and hosts:
+    def open_hosts() -> list[Host]:
+        return [h for h in hosts if h.open_ports()]
+
+    # ── Phase 3: ONE-SHOT nmap (per-host time budget, open ports only) ──
+    def _nmap() -> None:
+        targets = open_hosts()
         if progress:
-            num_fp_ports = sum(1 for h in hosts for p in h.ports if p.product_name)
-            progress(f"searchsploit lookup for {num_fp_ports} fingerprinted port(s)…")
-        with ThreadPoolExecutor(max_workers=min(host_workers, 16)) as pool:
-            futs = [pool.submit(enrich_host_with_exploits, h) for h in hosts]
+            progress(f"nmap one-shot on {len(targets)} host(s)…")
+        enrich_hosts_with_nmap(targets, timeout=nmap_timeout)
+
+    def _nmap_fallback() -> None:
+        per_host = {h.ip: [pp.number for pp in h.open_ports() if not pp.product_name]
+                    for h in hosts}
+        per_host = {ip: pl for ip, pl in per_host.items() if pl}
+        if not per_host:
+            return
+        if progress:
+            progress(f"nmap fallback: {len(per_host)} host(s), "
+                     f"{sum(len(v) for v in per_host.values())} unfingerprinted port(s)…")
+        enrich_hosts_with_nmap([h for h in hosts if h.ip in per_host],
+                               ports_per_host=per_host, timeout=nmap_timeout)
+
+    phase("use_nmap", use_nmap, _nmap)
+    phase("auto_fallback", auto_nmap_fallback, _nmap_fallback)
+
+    # ── Phase 3b: database fingerprinting (adds versions + CVEs) — before
+    # NVD / searchsploit / EPSS so its findings get enriched too.
+    def _db() -> None:
+        from .credentialed.db_fingerprint import (cve_lookup_for_databases,
+                                                  fingerprint_host_databases)
+        if progress:
+            progress("Deep database fingerprinting (MySQL/PG/MSSQL/Mongo/Redis/ES/...)")
+        db_results: dict[str, dict] = {}
+        for h in open_hosts():
+            if stopping():
+                break
+            r = fingerprint_host_databases(h.ip, h.open_ports(),
+                                           db_credentials=db_credentials)
+            if r:
+                db_results[h.ip] = r
+                cve_lookup_for_databases(h.ip, h.ports, r)
+        if db_results:
+            extra_findings["db_fingerprint"] = db_results
+    phase("db_fingerprint", db_fingerprint_enabled, _db)
+
+    # ── Phase 4: NVD CVE matching — after every fingerprinting source ───
+    def _nvd() -> None:
+        targets = open_hosts()
+        if progress:
+            progress(f"NVD CVE lookup for {len(targets)} host(s)…")
+        with ThreadPoolExecutor(max_workers=min(max(1, host_workers), 8)) as vp:
+            futs = {vp.submit(vuln_enrich_host, h): h for h in targets}
             for f in as_completed(futs):
                 try:
                     f.result()
-                except Exception as e:
-                    log.debug("searchsploit host enrich error: %s", e)
+                except Exception as e:  # noqa: BLE001
+                    note("vuln_scan", f"CVE lookup failed: {e}", "error", futs[f].ip)
+    phase("vuln_scan", vuln_scan, _nvd)
 
-    # ── Phase 5: EPSS + KEV CVE prioritization ──────────────────────────
-    if epss_kev and hosts:
-        total_cves = sum(len(p.cves) for h in hosts for p in h.ports)
-        if total_cves:
-            if progress:
-                progress(f"EPSS+KEV enrichment for {total_cves} CVE(s)…")
-            try:
-                enrich_hosts_with_epss_kev(hosts)
-            except Exception as e:
-                log.warning("EPSS/KEV enrichment failed: %s", e)
-
-    # ── Phase 6: Shodan InternetDB (public IPs only) ────────────────────
-    if shodan_enabled and hosts:
+    # ── Phase 5: searchsploit (richest fingerprints by now) ─────────────
+    def _searchsploit() -> None:
         if progress:
-            progress(f"Shodan InternetDB lookup for {len(hosts)} host(s)…")
-        try:
-            enrich_hosts_with_shodan(hosts)
-        except Exception as e:
-            log.warning("Shodan enrichment failed: %s", e)
+            progress("searchsploit lookup…")
+        with ThreadPoolExecutor(max_workers=min(max(1, host_workers), 16)) as sp:
+            futs = {sp.submit(enrich_host_with_exploits, h): h for h in open_hosts()}
+            for f in as_completed(futs):
+                try:
+                    f.result()
+                except Exception as e:  # noqa: BLE001
+                    note("use_searchsploit", f"lookup failed: {e}", "error", futs[f].ip)
+    phase("use_searchsploit", use_searchsploit, _searchsploit)
 
-    # ── Phase 7: DNS enumeration (target-level, when target is a domain) ─
+    # ── Phase 6: EPSS + KEV prioritization (all CVE sources are in) ─────
+    def _epss() -> None:
+        total = sum(len(pp.cves) for h in hosts for pp in h.ports)
+        if not total:
+            return
+        if progress:
+            progress(f"EPSS+KEV enrichment for {total} CVE(s)…")
+        enrich_hosts_with_epss_kev(hosts)
+    phase("epss_kev", epss_kev, _epss)
+
+    phase("shodan", shodan_enabled, lambda: enrich_hosts_with_shodan(hosts))
+
+    def _plugins() -> None:
+        from .runtime.plugins import discover_plugins, run_probe_plugins
+        loaded = discover_plugins()["probes"]
+        if not loaded:
+            note("plugins", "no trusted probe plugins installed", "info")
+            return
+        out: dict = {}
+        for h in open_hosts():
+            for pp in h.open_ports():
+                if stopping():
+                    break
+                r = run_probe_plugins(h.ip, pp.number)
+                if r:
+                    out.setdefault(h.ip, {})[pp.number] = r
+        if out:
+            extra_findings["plugins"] = out
+    phase("plugins", run_plugins, _plugins)
+
+    # ── Phase 7: target-level intel ──────────────────────────────────────
+    is_domain = _is_domain_target(target)
     dns_info = None
-    if dns_enum_enabled:
-        # Only run DNS enum if the original target looks like a domain
-        is_domain = bool(target and target.replace(".", "").replace("-", "").isalnum()
-                          is False) and not any(c.isdigit() for c in target.split(".")[0])
-        # Simpler heuristic: contains a letter and no slashes
-        is_domain = any(c.isalpha() for c in target) and "/" not in target
-        if is_domain:
-            if progress:
-                progress(f"DNS enumeration for {target}…")
-            try:
-                dns_info = enum_dns(target, brute_subdomains=True)
-            except Exception as e:
-                log.warning("DNS enum failed: %s", e)
-
-    # ── Phase 8: OSINT layer (target-level) ──────────────────────────────
     osint_info = None
-    if osint_enabled:
+    netfabric_info: Optional[dict] = None
+
+    def _dns() -> None:
+        nonlocal dns_info
+        if not is_domain:
+            note("dns_enum", "skipped: target is not a domain name", "info")
+            return
+        if progress:
+            progress(f"DNS enumeration for {target}…")
+        dns_info = enum_dns(target, brute_subdomains=True)
+    phase("dns_enum", dns_enum_enabled, _dns)
+
+    def _osint() -> None:
+        nonlocal osint_info
         if progress:
             progress("OSINT lookup (crt.sh + ASN + RDAP)…")
-        try:
-            osint_info = run_osint(target, hosts)
-        except Exception as e:
-            log.warning("OSINT failed: %s", e)
+        osint_info = run_osint(target, hosts)
+    phase("osint", osint_enabled, _osint)
 
-    # ── Phase 9: Network fabric (DHCP + traceroute) ─────────────────────
-    netfabric_info = None
-    if netfabric_enabled:
-        netfabric_info = {}
+    def _netfabric() -> None:
+        nonlocal netfabric_info
+        info: dict = {}
         if progress:
             progress("DHCP discover…")
         try:
             dhcp = dhcp_discover()
             if dhcp:
-                netfabric_info["dhcp"] = dhcp
-        except Exception as e:
-            log.warning("DHCP discover failed: %s", e)
-        # Traceroute to first few hosts (cap to keep scan time bounded)
-        trace_targets = [h.ip for h in hosts if h.ports][:5]
-        if trace_targets:
+                info["dhcp"] = dhcp
+        except Exception as e:  # noqa: BLE001
+            note("netfabric", f"DHCP discover failed: {e}")
+        trace_targets = [h.ip for h in open_hosts()][:5]
+        if trace_targets and not stopping():
             if progress:
                 progress(f"traceroute to {len(trace_targets)} host(s)…")
-            try:
-                netfabric_info["traceroute"] = traceroute_many(trace_targets)
-            except Exception as e:
-                log.warning("traceroute failed: %s", e)
-        if not netfabric_info:
-            netfabric_info = None
+            info["traceroute"] = traceroute_many(trace_targets)
+        netfabric_info = info or None
+    phase("netfabric", netfabric_enabled, _netfabric)
 
-    # ── Phase 10: Extra-finding modules (Phase 35) ──────────────────────
-    # Phase 63: extra_findings is declared up at the top of run_scan so the
-    # checkpoint inside the per-host loop captures the same dict reference.
-
-    if ics_check and hosts:
+    # ── Phase 8: extra-finding modules ───────────────────────────────────
+    def _ics() -> None:
+        from .specialized.ics import probe_ics_host
         if progress:
             progress("ICS protocol probes (Modbus/BACnet/DNP3/S7/EthIP)…")
-        try:
-            from .specialized.ics import probe_ics_host
-            ics_results = {}
-            for h in hosts:
-                open_ps = h.open_ports()
-                if not open_ps:
-                    continue
-                r = probe_ics_host(h.ip, [p.number for p in open_ps])
-                if r:
-                    ics_results[h.ip] = r
-            if ics_results:
-                extra_findings["ics"] = ics_results
-        except Exception as e:
-            log.warning("ICS check failed: %s", e)
+        out = {}
+        for h in open_hosts():
+            if stopping():
+                break
+            r = probe_ics_host(h.ip, [pp.number for pp in h.open_ports()])
+            if r:
+                out[h.ip] = r
+        if out:
+            extra_findings["ics"] = out
+    phase("ics", ics_check, _ics)
 
-    if web_security_check and hosts:
+    def _web_security() -> None:
+        from .active.web_security import analyze_response
+        from .core.port_classifier import is_https
         if progress:
             progress("Web security analysis (JWT/CSP/cookies)…")
-        try:
-            from .active.web_security import analyze_response
-            ws_results: dict = {}
-            for h in hosts:
-                host_ws: list = []
-                from .core.port_classifier import is_https
-                for p in h.open_ports():
-                    if not p.http_info:
-                        continue
-                    headers = p.http_info.get("headers", {})
-                    ws_result = analyze_response(headers, b"",
-                                                  url_was_https=is_https(p))
-                    if ws_result.get("issue_count"):
-                        host_ws.append({"port": p.number, **ws_result})
-                if host_ws:
-                    ws_results[h.ip] = host_ws
-            if ws_results:
-                extra_findings["web_security"] = ws_results
-        except Exception as e:
-            log.warning("web security check failed: %s", e)
+        out: dict = {}
+        for h in hosts:
+            items = []
+            for pp in h.open_ports():
+                if not pp.http_info:
+                    continue
+                r = analyze_response(pp.http_info.get("headers", {}), b"",
+                                     url_was_https=is_https(pp))
+                if r.get("issue_count"):
+                    items.append({"port": pp.number, **r})
+            if items:
+                out[h.ip] = items
+        if out:
+            extra_findings["web_security"] = out
+    phase("web_security", web_security_check, _web_security)
 
-    # Phase 73: advanced web cluster (JWT crack / GraphQL audit / DOM XSS /
-    # passive IDOR). Opt-in and active, so gated behind explicit flags.
-    if (jwt_crack or graphql_audit or dom_xss or idor_passive) and hosts:
+    def _web_cluster() -> None:
+        from .active.web_cluster import run_web_cluster
+        from .core.port_classifier import is_http, is_https
         if progress:
             progress("Advanced web audits (JWT/GraphQL/DOM-XSS/IDOR)…")
-        try:
-            from .active.web_cluster import run_web_cluster
-            from .core.port_classifier import is_https, is_http
-            web_results: dict = {}
-            for h in hosts:
-                ports_tls = [(p.number, is_https(p)) for p in h.open_ports()
-                             if is_http(p) or is_https(p)]
-                if not ports_tls:
-                    continue
-                # Gather any discovered URLs for passive IDOR detection.
-                urls: list[str] = []
-                for p in h.open_ports():
-                    ci = p.crawl_info or {}
-                    urls.extend(ci.get("urls", []) or [])
-                    if p.service_intel:
-                        urls.extend(p.service_intel.get("api_endpoints", []) or [])
-                r = run_web_cluster(
-                    h.ip, ports_tls, discovered_urls=urls,
-                    jwt_crack=jwt_crack, graphql_audit=graphql_audit,
-                    dom_xss=dom_xss, idor_passive=idor_passive)
-                if r:
-                    web_results[h.ip] = r
-            if web_results:
-                extra_findings["web_advanced"] = web_results
-        except Exception as e:
-            log.warning("advanced web cluster failed: %s", e)
+        out: dict = {}
+        for h in hosts:
+            if stopping():
+                break
+            ports_tls = [(pp.number, is_https(pp)) for pp in h.open_ports()
+                         if is_http(pp) or is_https(pp)]
+            if not ports_tls:
+                continue
+            r = run_web_cluster(
+                h.ip, ports_tls, discovered_urls=_discovered_urls(h),
+                jwt_crack=jwt_crack, graphql_audit=graphql_audit,
+                dom_xss=dom_xss, idor_passive=idor_passive)
+            if r:
+                out[h.ip] = r
+        if out:
+            extra_findings["web_advanced"] = out
+    phase("web_cluster", jwt_crack or graphql_audit or dom_xss or idor_passive,
+          _web_cluster)
 
-    if check_default_creds and hosts:
-        # Phase 63: respect safe-mode (this is a LOCKOUT-RISK check)
-        from .safety_kit.safety import safe_to_run as _gate
-        if not _gate("default_creds"):
-            log.info("default_creds skipped (safe-mode)")
-        else:
-            if progress:
-                progress("Default credential checks…")
-            try:
-                from .active.default_creds import check_host_defaults
-                dc_results: dict = {}
-                for h in hosts:
-                    # Phase 56: default-cred check should only target OPEN ports
-                    ports = [p.number for p in h.open_ports()]
-                    if ports:
-                        found = check_host_defaults(h.ip, ports)
-                        if found:
-                            dc_results[h.ip] = found
-                if dc_results:
-                    extra_findings["default_creds"] = dc_results
-            except Exception as e:
-                log.warning("default_creds failed: %s", e)
+    def _web_flow() -> None:
+        extra_findings["web_flow"] = _run_web_flow(web_flow, progress)
+    phase("web_flow", bool(web_flow), _web_flow)
 
-    if smtp_audit and hosts:
+    def _default_creds() -> None:
+        from .active.default_creds import check_host_defaults
+        if progress:
+            progress("Default credential checks…")
+        out: dict = {}
+        for h in open_hosts():
+            if stopping():
+                break
+            found = check_host_defaults(h.ip, [pp.number for pp in h.open_ports()])
+            if found:
+                out[h.ip] = found
+        if out:
+            extra_findings["default_creds"] = out
+    phase("check_default_creds", check_default_creds, _default_creds)
+
+    def _smtp() -> None:
+        from .active.smtp_test import audit_smtp
         if progress:
             progress("SMTP audits (open relay + VRFY/EXPN)…")
-        try:
-            from .active.smtp_test import audit_smtp
-            smtp_results: dict = {}
-            for h in hosts:
-                # Phase 56 contract: SMTP probe only on OPEN ports.
-                # audit_smtp opens a TCP+EHLO+VRFY+EXPN session; against
-                # a closed/filtered port that wastes a full SMTP timeout
-                # (~5-10s per port) with no possible finding.
-                for p in h.open_ports():
-                    if p.number in (25, 587, 465):
-                        r = audit_smtp(h.ip, p.number)
-                        if r:
-                            smtp_results.setdefault(h.ip, {})[p.number] = r
-            if smtp_results:
-                extra_findings["smtp_audit"] = smtp_results
-        except Exception as e:
-            log.warning("smtp_audit failed: %s", e)
+        out: dict = {}
+        for h in open_hosts():
+            for pp in h.open_ports():
+                if pp.number in (25, 587, 465) and not stopping():
+                    r = audit_smtp(h.ip, pp.number)
+                    if r:
+                        out.setdefault(h.ip, {})[pp.number] = r
+        if out:
+            extra_findings["smtp_audit"] = out
+    phase("smtp_audit", smtp_audit, _smtp)
 
-    if check_takeover and dns_info:
-        if progress:
-            progress("Subdomain takeover detection…")
-        try:
-            from .active.takeover import check_subdomains
-            subdomains = [s["name"] for s in dns_info.get("subdomains_found", [])]
-            if subdomains:
-                takeovers = check_subdomains(subdomains)
-                if takeovers:
-                    extra_findings["takeover"] = takeovers
-        except Exception as e:
-            log.warning("takeover check failed: %s", e)
+    def _takeover() -> None:
+        from .active.takeover import check_subdomains
+        if not dns_info:
+            note("check_takeover", "skipped: needs a domain target and DNS "
+                 "enumeration results", "info")
+            return
+        subs = [x["name"] for x in dns_info.get("subdomains_found", [])]
+        if subs:
+            if progress:
+                progress("Subdomain takeover detection…")
+            t = check_subdomains(subs)
+            if t:
+                extra_findings["takeover"] = t
+    phase("check_takeover", check_takeover, _takeover)
 
-    if check_cloud and cloud_keyword:
+    def _cloud() -> None:
+        from .specialized.cloud_assets import discover_cloud_assets
         if progress:
             progress(f"Cloud asset discovery for '{cloud_keyword}'…")
-        try:
-            from .specialized.cloud_assets import discover_cloud_assets
-            cloud = discover_cloud_assets(cloud_keyword)
-            if cloud:
-                extra_findings["cloud_assets"] = cloud
-        except Exception as e:
-            log.warning("cloud asset discovery failed: %s", e)
+        c = discover_cloud_assets(cloud_keyword)
+        if c:
+            extra_findings["cloud_assets"] = c
+    phase("check_cloud", bool(check_cloud and cloud_keyword), _cloud)
 
-    if ad_enum_domain:
+    def _ad_enum() -> None:
+        from .ad.ad_enum import run_ad_enum
         if progress:
             progress(f"AD enumeration for {ad_enum_domain}…")
-        try:
-            from .ad.ad_enum import run_ad_enum
-            extra_findings["ad_enum"] = run_ad_enum(ad_enum_domain)
-        except Exception as e:
-            log.warning("AD enum failed: %s", e)
+        r = run_ad_enum(ad_enum_domain)
+        extra_findings["ad_enum"] = r
+        if isinstance(r, dict) and r.get("skipped_reason"):
+            note("ad_enum", f"skipped: {r['skipped_reason']}", "warning")
+    phase("ad_enum", bool(ad_enum_domain), _ad_enum)
 
-    if asrep_roast and ad_enum_domain:
-        # Phase 63: safe-mode gates Kerberos roasting (generates failed
-        # authentication logs in AD)
-        from .safety_kit.safety import safe_to_run as _gate
-        if not _gate("asrep_roast"):
-            log.info("asrep_roast skipped (safe-mode)")
-        else:
-            if progress:
-                progress(f"AS-REP roasting for {ad_enum_domain}…")
-            try:
-                from .ad.kerberoast import run_roast
-                extra_findings["asrep_roast"] = run_roast(ad_enum_domain)
-            except Exception as e:
-                log.warning("AS-REP roast failed: %s", e)
+    def _asrep() -> None:
+        from .ad.kerberoast import run_roast
+        from .safety_kit.safety import in_scope
+        if not in_scope(ad_enum_domain):
+            note("asrep_roast", f"skipped: {ad_enum_domain} is outside the scope", "warning")
+            return
+        if progress:
+            progress(f"AS-REP roasting for {ad_enum_domain}…")
+        extra_findings["asrep_roast"] = run_roast(ad_enum_domain)
+    phase("asrep_roast", bool(asrep_roast and ad_enum_domain), _asrep)
 
-    # Phase 70: credentialed AD deep audits — authenticated LDAP (NTLM bind).
-    # These require explicit domain credentials AND an explicit flag, so they
-    # are strongly opt-in. They are read-only directory reads (low noise) but
-    # still produce a logon event, so we surface failures honestly rather than
-    # claiming a result that did not happen.
-    if ad_enum_domain and ad_credentials and (
-            bloodhound_collect or adcs_audit or ticket_risk):
+    def _ad_deep() -> None:
+        from .safety_kit.safety import in_scope
         dc_host = ad_credentials.get("dc") or _resolve_dc_host(ad_enum_domain)
         if not dc_host:
-            log.warning("AD deep audit skipped: could not resolve a DC for %s "
-                        "(supply --ad-dc HOST)", ad_enum_domain)
-        else:
-            common = dict(domain=ad_enum_domain,
-                          username=ad_credentials["user"],
-                          password=ad_credentials["password"],
-                          use_ssl=bool(ad_credentials.get("ssl")))
-            if bloodhound_collect:
-                if progress:
-                    progress(f"BloodHound collection on {dc_host}…")
-                try:
-                    from .ad.bloodhound import run_collection
-                    extra_findings["bloodhound"] = run_collection(
-                        dc_host, out_path=ad_credentials.get(
-                            "out", "bloodhound_explotica.zip"), **common)
-                except Exception as e:
-                    log.warning("BloodHound collection failed: %s", e)
-                    extra_findings["bloodhound"] = {
-                        "collected": False, "error": str(e)}
-            if adcs_audit:
-                if progress:
-                    progress(f"ADCS ESC audit on {dc_host}…")
-                try:
-                    from .ad.adcs import run_adcs_audit
-                    extra_findings["adcs_audit"] = run_adcs_audit(
-                        dc_host, **common)
-                except Exception as e:
-                    log.warning("ADCS audit failed: %s", e)
-                    extra_findings["adcs_audit"] = {"error": str(e)}
-            if ticket_risk:
-                if progress:
-                    progress(f"Kerberos ticket-risk audit on {dc_host}…")
-                try:
-                    from .ad.ticket_risk import run_ticket_risk_audit
-                    extra_findings["ticket_risk"] = run_ticket_risk_audit(
-                        dc_host, **common)
-                except Exception as e:
-                    log.warning("ticket-risk audit failed: %s", e)
-                    extra_findings["ticket_risk"] = {"error": str(e)}
+            note("ad_audit", f"skipped: could not resolve a DC for {ad_enum_domain} "
+                 "(supply --ad-dc HOST)", "error")
+            return
+        if not in_scope(dc_host):
+            note("ad_audit", f"skipped: DC {dc_host} is outside the scope "
+                 "(add it with --ad-dc)", "error")
+            return
+        common = dict(domain=ad_enum_domain, username=ad_credentials["user"],
+                      password=ad_credentials["password"],
+                      use_ssl=bool(ad_credentials.get("ssl")))
+        if bloodhound_collect and not stopping():
+            from .ad.bloodhound import run_collection
+            if progress:
+                progress(f"BloodHound collection on {dc_host}…")
+            try:
+                extra_findings["bloodhound"] = run_collection(
+                    dc_host, out_path=ad_credentials.get(
+                        "out", "bloodhound_explotica.zip"), **common)
+            except Exception as e:  # noqa: BLE001
+                extra_findings["bloodhound"] = {"collected": False, "error": str(e)}
+                note("bloodhound", f"collection failed: {e}", "error")
+        if adcs_audit and not stopping():
+            from .ad.adcs import run_adcs_audit
+            if progress:
+                progress(f"ADCS ESC audit on {dc_host}…")
+            try:
+                extra_findings["adcs_audit"] = run_adcs_audit(dc_host, **common)
+            except Exception as e:  # noqa: BLE001
+                extra_findings["adcs_audit"] = {"error": str(e)}
+                note("adcs_audit", f"audit failed: {e}", "error")
+        if ticket_risk and not stopping():
+            from .ad.ticket_risk import run_ticket_risk_audit
+            if progress:
+                progress(f"Kerberos ticket-risk audit on {dc_host}…")
+            try:
+                extra_findings["ticket_risk"] = run_ticket_risk_audit(dc_host, **common)
+            except Exception as e:  # noqa: BLE001
+                extra_findings["ticket_risk"] = {"error": str(e)}
+                note("ticket_risk", f"audit failed: {e}", "error")
+    phase("ad_audit", bool(ad_enum_domain and ad_credentials
+                           and (bloodhound_collect or adcs_audit or ticket_risk)),
+          _ad_deep)
 
-    if honeypot_check and hosts:
-        if progress:
-            progress("Honeypot detection (Cowrie/Kippo/Dionaea/Conpot)…")
-        try:
-            from .specialized.honeypot import detect_honeypot_in_scan
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            hp = detect_honeypot_in_scan(scan_dict)
-            if hp:
-                extra_findings["honeypot_indicators"] = hp
-        except Exception as e:
-            log.warning("honeypot detection failed: %s", e)
+    def _scan_dict() -> dict:
+        return {"hosts": [h.to_dict() for h in hosts]}
 
-    if os_fp_db and hosts:
-        if progress:
-            progress("Multi-signal OS fingerprinting…")
-        try:
-            from .fingerprint.os_fp_db import fingerprint_scan
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            extra_findings["os_fingerprints"] = fingerprint_scan(scan_dict)
-        except Exception as e:
-            log.warning("OS fingerprint failed: %s", e)
+    def _honeypot() -> None:
+        from .specialized.honeypot import detect_honeypot_in_scan
+        hp = detect_honeypot_in_scan(_scan_dict())
+        if hp:
+            extra_findings["honeypot_indicators"] = hp
+    phase("honeypot_check", honeypot_check, _honeypot)
 
-    if verify_cve_probes and hosts:
+    def _os_fp() -> None:
+        from .fingerprint.os_fp_db import fingerprint_scan
+        extra_findings["os_fingerprints"] = fingerprint_scan(_scan_dict())
+    phase("os_fp_db", os_fp_db, _os_fp)
+
+    def _verify() -> None:
+        from .vulns.verify_probes import verify_scan
         if progress:
             progress("Verification probes (Heartbleed/MS17-010/Shellshock/BlueKeep/Log4Shell…)")
-        try:
-            from .vulns.verify_probes import verify_scan
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            verify_results = verify_scan(scan_dict)
-            if verify_results:
-                extra_findings["verified_cves"] = verify_results
-        except Exception as e:
-            log.warning("verify probes failed: %s", e)
+        r = verify_scan(_scan_dict())
+        if r:
+            extra_findings["verified_cves"] = r
+    phase("verify_cves", verify_cve_probes, _verify)
 
-    if credentialed_scan_enabled and ssh_credentials and hosts:
+    def _creds() -> None:
+        from .credentialed.creds_scan import credentialed_scan_hosts
         if progress:
-            progress(f"Credentialed SSH scan ({ssh_credentials.get('username','root')}@…)")
-        try:
-            from .credentialed.creds_scan import credentialed_scan_hosts
-            creds_results = credentialed_scan_hosts(hosts, ssh_credentials)
-            if creds_results:
-                extra_findings["credentialed"] = creds_results
-        except Exception as e:
-            log.warning("credentialed scan failed: %s", e)
+            progress(f"Credentialed SSH scan ({ssh_credentials.get('username', 'root')}@…)")
+        r = credentialed_scan_hosts(open_hosts(), ssh_credentials)
+        if r:
+            extra_findings["credentialed"] = r
+    phase("ssh_creds", bool(credentialed_scan_enabled and ssh_credentials), _creds)
 
-    if winrm_credentialed and winrm_credentials and hosts:
+    def _winrm() -> None:
+        from .credentialed.winrm_scan import winrm_scan_hosts
         if progress:
             progress("Credentialed WinRM scan (Windows hosts)…")
-        try:
-            from .credentialed.winrm_scan import winrm_scan_hosts
-            winrm_results = winrm_scan_hosts(hosts, winrm_credentials)
-            if winrm_results:
-                extra_findings["winrm_credentialed"] = winrm_results
-        except Exception as e:
-            log.warning("WinRM scan failed: %s", e)
+        r = winrm_scan_hosts(open_hosts(), winrm_credentials)
+        if r:
+            extra_findings["winrm_credentialed"] = r
+    phase("winrm_creds", bool(winrm_credentialed and winrm_credentials), _winrm)
 
-    if verify_cves_v2 and hosts:
+    def _verify_v2() -> None:
+        from .vulns.verify_probes_v2 import verify_scan_v2
         if progress:
-            progress("Extended verification probes (Citrix/Confluence/Spring4Shell/MOVEit/F5/…)")
-        try:
-            from .vulns.verify_probes_v2 import verify_scan_v2
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            v2_results = verify_scan_v2(scan_dict)
-            if v2_results:
-                extra_findings["verified_cves_v2"] = v2_results
-        except Exception as e:
-            log.warning("v2 verify probes failed: %s", e)
+            progress("Extended verification probes (Citrix/Confluence/Spring4Shell/F5/…)")
+        r = verify_scan_v2(_scan_dict())
+        if r:
+            extra_findings["verified_cves_v2"] = r
+    phase("verify_cves_v2", verify_cves_v2, _verify_v2)
 
-    # ── Phase 61 wiring: db_fingerprint / snmp_inventory / web_appscan /
-    # container_scan / subdomain_enum — all gated on their respective flags.
-    if db_fingerprint_enabled and hosts:
-        if progress:
-            progress("Deep database fingerprinting (MySQL/PG/MSSQL/Mongo/Redis/ES/...)")
-        try:
-            from .credentialed.db_fingerprint import (fingerprint_host_databases,
-                                            cve_lookup_for_databases)
-            db_results: dict[str, dict] = {}
-            for h in hosts:
-                r = fingerprint_host_databases(
-                    h.ip, h.ports, db_credentials=db_credentials
-                )
-                if r:
-                    db_results[h.ip] = r
-                    # Look up CVEs for fingerprinted DBs and attach to ports
-                    cve_lookup_for_databases(h.ip, h.ports, r)
-            if db_results:
-                extra_findings["db_fingerprint"] = db_results
-        except Exception as e:
-            log.warning("db_fingerprint failed: %s", e)
-
-    if snmp_inventory_enabled and hosts:
+    def _snmp_inv() -> None:
+        from .credentialed.snmp_inventory import snmp_inventory_hosts
         if progress:
             progress("SNMP credentialed inventory (hrSWInstalled walk)…")
-        try:
-            from .credentialed.snmp_inventory import snmp_inventory_hosts
-            creds = snmp_creds or {"version": "2c", "community": "public"}
-            snmp_results = snmp_inventory_hosts(hosts, creds)
-            if snmp_results:
-                extra_findings["snmp_inventory"] = snmp_results
-        except Exception as e:
-            log.warning("snmp_inventory failed: %s", e)
+        r = snmp_inventory_hosts(hosts, snmp_creds or {"version": "2c",
+                                                       "community": "public"})
+        if r:
+            extra_findings["snmp_inventory"] = r
+    phase("snmp_inventory", snmp_inventory_enabled, _snmp_inv)
 
-    if web_appscan_enabled and hosts:
-        # Phase 63: web app fuzzing can trip WAFs / fill logs / lock accounts
-        from .safety_kit.safety import safe_to_run as _gate
-        if not _gate("web_appscan"):
-            log.info("web_appscan skipped (safe-mode)")
-        else:
-            if progress:
-                progress("OWASP-class web app scanner (form fuzz + API discovery)…")
-            try:
-                from .active.web_appscan import scan_hosts_webapps
-                wa_results = scan_hosts_webapps(
-                    hosts, include_time_based=sqli_time_based
-                )
-                if wa_results:
-                    extra_findings["web_appscan"] = wa_results
-            except Exception as e:
-                log.warning("web_appscan failed: %s", e)
+    def _appscan() -> None:
+        from .active.web_appscan import scan_hosts_webapps
+        if progress:
+            progress("OWASP-class web app scanner (form fuzz + API discovery)…")
+        r = scan_hosts_webapps(open_hosts(), include_time_based=sqli_time_based,
+                               login_creds=web_appscan_login)
+        if r:
+            extra_findings["web_appscan"] = r
+    phase("web_appscan", web_appscan_enabled, _appscan)
 
-    if container_scan_enabled and hosts:
+    def _containers() -> None:
+        from .active.container_scan import scan_hosts_containers
         if progress:
             progress("Container + K8s scanning (Docker daemon, CIS audit, Trivy)…")
-        try:
-            from .active.container_scan import scan_hosts_containers
-            cont_results = scan_hosts_containers(
-                hosts, kube_token=kube_token, run_trivy=True
-            )
-            if cont_results:
-                extra_findings["container_scan"] = cont_results
-        except Exception as e:
-            log.warning("container_scan failed: %s", e)
+        r = scan_hosts_containers(open_hosts(), kube_token=kube_token, run_trivy=True)
+        if r:
+            extra_findings["container_scan"] = r
+    phase("container_scan", container_scan_enabled, _containers)
 
-    if subdomain_enum_enabled and hosts:
-        # Only meaningful when target was a domain
-        if "." in target and "/" not in target and progress:
+    def _subdomains() -> None:
+        from .active.subdomain_extended import enumerate_subdomains
+        if not is_domain:
+            note("subdomain_enum", "skipped: target is not a domain name", "info")
+            return
+        if progress:
             progress("Subdomain enumeration + takeover scan…")
-        try:
-            from .active.subdomain_extended import enumerate_subdomains
-            if "." in target and "/" not in target:
-                sub_results = enumerate_subdomains(
-                    target, wordlist=subdomain_wordlist,
-                    include_permutations=True
-                )
-                if sub_results:
-                    extra_findings["subdomain_enum"] = sub_results
-        except Exception as e:
-            log.warning("subdomain_enum failed: %s", e)
+        r = enumerate_subdomains(target, wordlist=subdomain_wordlist,
+                                 include_permutations=True)
+        if r:
+            extra_findings["subdomain_enum"] = r
+    phase("subdomain_enum", subdomain_enum_enabled, _subdomains)
 
-    # Phase 61: combined-risk scoring once EPSS/KEV are populated
-    if epss_kev and hosts:
-        try:
-            from .vulns.epss_kev import summarize_epss_kev_for_hosts
-            extra_findings["risk_summary"] = summarize_epss_kev_for_hosts(hosts)
-        except Exception as e:
-            log.debug("risk summary failed: %s", e)
+    def _risk_summary() -> None:
+        from .vulns.epss_kev import summarize_epss_kev_for_hosts
+        extra_findings["risk_summary"] = summarize_epss_kev_for_hosts(hosts)
+    phase("risk_summary", epss_kev, _risk_summary)
 
-    if web_fuzz_enabled and hosts:
-        # Phase 63: web fuzz sends injection payloads that may trip WAFs
-        from .safety_kit.safety import safe_to_run as _gate
-        if not _gate("web_fuzz"):
-            log.info("web_fuzz skipped (safe-mode)")
-            web_fuzz_enabled = False
-    if web_fuzz_enabled and hosts:
+    def _fuzz() -> None:
+        from .active.web_fuzz import fuzz_scan
         if progress:
             progress("Active web fuzzing (SQLi/XSS/path-traversal/SSRF/CRLF)…")
-        try:
-            from .active.web_fuzz import fuzz_scan
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            fuzz_results = fuzz_scan(scan_dict, include_sqli_time=sqli_time_based)
-            if fuzz_results:
-                extra_findings["web_fuzz"] = fuzz_results
-        except Exception as e:
-            log.warning("web fuzzing failed: %s", e)
+        r = fuzz_scan(_scan_dict(), include_sqli_time=sqli_time_based)
+        if r:
+            extra_findings["web_fuzz"] = r
+    phase("web_fuzz", web_fuzz_enabled, _fuzz)
 
-    if prioritize_scores and hosts:
+    def _prioritize() -> None:
+        from .vulns.prioritize import score_scan_result
         if progress:
             progress("Computing prioritization scores…")
-        try:
-            from .vulns.prioritize import score_scan_result
-            scan_dict = {"hosts": [h.to_dict() for h in hosts]}
-            extra_findings["prioritization"] = score_scan_result(scan_dict)
-        except Exception as e:
-            log.warning("prioritization failed: %s", e)
+        extra_findings["prioritization"] = score_scan_result(_scan_dict())
+    phase("prioritize", prioritize_scores, _prioritize)
 
-    if compliance_frameworks and hosts:
+    def _compliance() -> None:
+        from .specialized.compliance import ALL_FRAMEWORKS, evaluate
+        fws = [f.strip().lower() for f in compliance_frameworks if f.strip()]
+        unknown = [f for f in fws if f not in ALL_FRAMEWORKS]
+        if unknown:
+            note("compliance", f"unknown framework(s) ignored: {', '.join(unknown)} "
+                 f"(known: {', '.join(sorted(ALL_FRAMEWORKS))})", "warning")
         if progress:
-            progress(f"Compliance check: {', '.join(compliance_frameworks)}…")
-        try:
-            from .specialized.compliance import evaluate, ALL_FRAMEWORKS
-            scan_dict = {
-                "hosts": [h.to_dict() for h in hosts],
-                "extra_findings": extra_findings,
-            }
-            comp: dict = {}
-            for fw in compliance_frameworks:
-                if fw.lower() in ALL_FRAMEWORKS:
-                    comp[fw] = evaluate(scan_dict, framework=fw)
-            if comp:
-                extra_findings["compliance"] = comp
-        except Exception as e:
-            log.warning("compliance check failed: %s", e)
+            progress(f"Compliance check: {', '.join(fws)}…")
+        scan_dict = {"hosts": [h.to_dict() for h in hosts],
+                     "extra_findings": extra_findings}
+        comp = {fw: evaluate(scan_dict, framework=fw)
+                for fw in fws if fw in ALL_FRAMEWORKS}
+        if comp:
+            extra_findings["compliance"] = comp
+    phase("compliance", bool(compliance_frameworks), _compliance)
 
-    return ScanResult(
-        target=target,
-        started_at=started_iso,
-        finished_at=ScanResult.now_iso(),
-        duration_s=round(time.perf_counter() - t0, 2),
-        hosts=hosts,
-        scanner_version=__version__,
-        dns_info=dns_info,
-        osint_info=osint_info,
-        netfabric_info=netfabric_info,
-        extra_findings=extra_findings or None,
-    )
+    checkpoint.close()
+    if stopping():
+        if checkpoint.enabled:
+            checkpoint.finalize(checkpoint_data)
+        note("shutdown",
+             f"scan interrupted: {len(completed)}/{len(hosts)} host(s) completed"
+             + (f"; skipped: {', '.join(skipped_phases)}" if skipped_phases else "")
+             + (". Re-run with --resume to continue." if checkpoint.enabled else "."),
+             "error")
+    return result(hosts, dns_info=dns_info, osint_info=osint_info,
+                  netfabric_info=netfabric_info)
+
+
+def _is_domain_target(target: str) -> bool:
+    """True for a hostname/domain target — not an IP, CIDR, range or list."""
+    import ipaddress
+    import re
+    t = (target or "").strip().lower().rstrip(".")
+    if not t or "/" in t or "," in t or " " in t:
+        return False
+    try:
+        ipaddress.ip_address(t)
+        return False
+    except ValueError:
+        pass
+    return bool(re.fullmatch(
+        r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}", t))
+
+
+def _discovered_urls(h: Host) -> list[str]:
+    """URLs the crawlers found on this host (input for passive IDOR checks)."""
+    from .core.port_classifier import is_https
+    urls: list[str] = []
+    for pp in h.open_ports():
+        ci = pp.crawl_info or {}
+        for page in ci.get("pages_crawled") or []:
+            url = page.get("url") if isinstance(page, dict) else page
+            if url:
+                urls.append(url)
+        base = ("https" if is_https(pp) else "http") + f"://{h.ip}:{pp.number}"
+        for ep in (ci.get("api_endpoints_found") or []) + (ci.get("api_endpoints") or []):
+            if isinstance(ep, str):
+                urls.append(ep if "://" in ep
+                            else base + ("" if ep.startswith("/") else "/") + ep)
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _run_web_flow(spec: dict, progress: ProgressCb) -> dict:
+    """Run a user-declared multi-step HTTP flow (see active/session_flows).
+
+    Every step URL must resolve to a host inside the declared scope; the
+    whole flow is refused otherwise. Spec:
+      {"base_url": "https://app.example/", "steps": [
+         {"name": "login", "method": "POST", "url": "/login",
+          "data": {"user": "u", "pass": "p"}, "expect_status": [302],
+          "extract": {"order_id": "order=(\\d+)"}}, ...]}
+    """
+    from urllib.parse import urljoin, urlsplit
+    from .active.session_flows import FlowStep, run_flow, socket_transport
+    from .safety_kit.safety import in_scope
+    base = spec.get("base_url", "")
+    steps: list = []
+    for i, st in enumerate(spec.get("steps") or []):
+        url = urljoin(base, st.get("url", ""))
+        host = urlsplit(url).hostname or ""
+        if not host or not in_scope(host):
+            raise ValueError(f"step {i + 1} URL host {host or '?'} is outside the scope")
+        steps.append(FlowStep(
+            name=str(st.get("name", f"step{i + 1}")),
+            method=str(st.get("method", "GET")),
+            url=st.get("url", ""), data=dict(st.get("data") or {}),
+            expect_status=tuple(st.get("expect_status")
+                                or (200, 201, 204, 301, 302, 303)),
+            extract=dict(st.get("extract") or {})))
+    if not steps:
+        raise ValueError("web flow has no steps")
+    if progress:
+        progress(f"Scripted web flow: {len(steps)} step(s)…")
+    return run_flow(steps, socket_transport, base_url=base)

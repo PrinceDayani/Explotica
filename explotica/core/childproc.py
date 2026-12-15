@@ -50,24 +50,47 @@ def spawn_scan(argv: Sequence[str], *, env_extra: Optional[dict] = None,
     )
 
 
-def terminate_scan(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
-    """Ask a child scan to stop (graceful first, then kill). Never raises."""
+def _wait_draining(proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait for exit while draining stdout/stderr. Returns True if exited.
+
+    A bare proc.wait() deadlocks: the child blocks writing its result table
+    into a full pipe (64 KB on Windows) and never exits. communicate() reads
+    the pipes while waiting. If another thread already owns the pipes
+    (ValueError/OSError from communicate), fall back to wait().
+    """
+    try:
+        proc.communicate(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+    except (ValueError, OSError):
+        try:
+            proc.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+
+def terminate_scan(proc: subprocess.Popen, grace_s: float = 10.0) -> None:
+    """Ask a child scan to stop (graceful first, then kill). Never raises.
+
+    Graceful = the child's shutdown handler cancels queued hosts and writes
+    its partial result (with a "shutdown" notice) to its --json path.
+    NOTE: this drains the child's pipes; if you need its output, read it
+    before calling, or read the --json file afterwards.
+    """
     if proc.poll() is not None:
         return
     try:
         if os.name == "nt":
-            # CTRL_BREAK reaches the child's process group → its graceful
-            # shutdown handler writes partial results.
+            # CTRL_BREAK reaches the child's process group → SIGBREAK handler.
             proc.send_signal(signal.CTRL_BREAK_EVENT)
         else:
             os.killpg(proc.pid, signal.SIGINT)
     except (OSError, ValueError, AttributeError):
         pass
-    try:
-        proc.wait(timeout=grace_s)
+    if _wait_draining(proc, grace_s):
         return
-    except subprocess.TimeoutExpired:
-        pass
     try:
         if os.name == "nt":
             proc.kill()
@@ -75,6 +98,7 @@ def terminate_scan(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         pass
+    _wait_draining(proc, 5.0)
 
 
 def run_scan_blocking(argv: Sequence[str], *, timeout: Optional[float] = None,

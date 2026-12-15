@@ -136,6 +136,12 @@ def is_https(port: Union[Port, int]) -> bool:
     svc = _port_service(port)
     if svc == "https":
         return True
+    if svc in ("tls", "ssl"):
+        # TLS is proven but the inner protocol isn't (e.g. https-get failed
+        # while the handshake succeeded). On a web port that's HTTPS —
+        # previously this returned False and the port got no TLS/web
+        # analysis at all.
+        return _port_number(port) in HTTPS_HINT_PORTS
     if svc and svc != "https":
         return False
     return _port_number(port) in HTTPS_HINT_PORTS

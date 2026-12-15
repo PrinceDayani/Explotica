@@ -30,6 +30,7 @@ CLI_ONLY_FLAGS = {
     "--safe-mode", "--shell", "--strict-scope", "--use-cred-vault", "--yes",
     "--sqli-time",          # sub-toggle of --web-fuzz, not a standalone module
     "--resume", "--allow-large-target",   # run-control, not modules
+    "--plugins",            # TODO(TUI stream): add a Setup-screen toggle
 }
 
 

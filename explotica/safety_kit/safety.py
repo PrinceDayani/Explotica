@@ -274,6 +274,7 @@ ACTIVE_CHECKS: dict[str, str] = {
     "container_scan": "ACTIVE: Docker / K8s enumeration + Trivy",
     "check_cloud": "ACTIVE: cloud bucket name enumeration (third-party)",
     "idor_test": "ACTIVE: passive IDOR surface detection on crawled URLs",
+    "plugins": "ACTIVE: installed third-party probe plugins",
 }
 
 INTRUSIVE_CHECKS: dict[str, str] = {
@@ -300,6 +301,7 @@ INTRUSIVE_CHECKS: dict[str, str] = {
     "verify_cves": "INTRUSIVE: CVE verification probes",
     "verify_cves_v2": "INTRUSIVE: extended CVE verification probes",
     "ics": "INTRUSIVE: ICS/PLC protocol probes (fragile devices)",
+    "web_flow": "INTRUSIVE: scripted multi-step HTTP flow (state-changing requests)",
 }
 
 # Options that configure HOW the scan runs (not WHICH checks run).
@@ -314,6 +316,7 @@ CONFIG_OPTIONS = frozenset({
     "ad_creds", "bloodhound_out", "ssh_key", "winrm_transport", "db_creds",
     "use_cred_vault", "snmp_community", "kube_token", "subdomain_wordlist",
     "full_coverage", "all_the_things", "allow_large_target", "resume",
+    "web_login", "web_login_creds",
     "help", "version",
 })
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
-from typing import Optional, Callable, Protocol
+from typing import Optional, Protocol
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +45,14 @@ _probe_port_index: dict[int, list[ProbePlugin]] = {}
 
 
 def register_probe(plugin: ProbePlugin) -> None:
-    """Register a probe plugin (for built-ins or programmatic use)."""
+    """Register a probe plugin (for built-ins or programmatic use).
+    Re-registering a name replaces it (no duplicate port-index entries)."""
+    old = _probe_plugins.get(plugin.name)
+    if old is not None:
+        for port in getattr(old, "ports", ()):
+            lst = _probe_port_index.get(port, [])
+            if old in lst:
+                lst.remove(old)
     _probe_plugins[plugin.name] = plugin
     for port in plugin.ports:
         _probe_port_index.setdefault(port, []).append(plugin)
@@ -58,41 +65,90 @@ def register_report(plugin: ReportPlugin) -> None:
     log.info("registered report plugin: %s", plugin.name)
 
 
-def discover_plugins() -> dict[str, list[str]]:
-    """Find + load all plugins from `explotica.probes` and `explotica.reports`
-    entry points. Returns dict of {group: [loaded plugin names]}.
+def _trusted_roots() -> list:
+    """Directories a plugin's distribution must live in: the interpreter's
+    site-packages (system, venv, user). NOT sys.path in general — that
+    includes the current working directory under `python -m`, so a planted
+    `*.dist-info/entry_points.txt` in CWD would otherwise run on discovery.
     """
-    loaded = {"probes": [], "reports": []}
-
-    # Probe plugins
-    try:
-        eps = importlib.metadata.entry_points(group="explotica.probes")
-    except TypeError:
-        # Python < 3.10
-        eps = importlib.metadata.entry_points().get("explotica.probes", [])
-    for ep in eps:
+    import site
+    import sysconfig
+    from pathlib import Path
+    roots = set()
+    for key in ("purelib", "platlib"):
         try:
-            cls = ep.load()
-            instance = cls() if callable(cls) else cls
-            register_probe(instance)
-            loaded["probes"].append(ep.name)
-        except Exception as e:
-            log.warning("failed to load probe plugin %s: %s", ep.name, e)
-
-    # Report plugins
+            roots.add(Path(sysconfig.get_paths()[key]).resolve())
+        except (KeyError, OSError):
+            pass
     try:
-        eps = importlib.metadata.entry_points(group="explotica.reports")
-    except TypeError:
-        eps = importlib.metadata.entry_points().get("explotica.reports", [])
-    for ep in eps:
-        try:
-            cls = ep.load()
-            instance = cls() if callable(cls) else cls
-            register_report(instance)
-            loaded["reports"].append(ep.name)
-        except Exception as e:
-            log.warning("failed to load report plugin %s: %s", ep.name, e)
+        roots.update(Path(x).resolve() for x in site.getsitepackages())
+    except (AttributeError, OSError):
+        pass
+    try:
+        roots.add(Path(site.getusersitepackages()).resolve())
+    except (AttributeError, OSError):
+        pass
+    return sorted(roots)
 
+
+def _is_trusted(ep) -> bool:
+    from pathlib import Path
+    dist = getattr(ep, "dist", None)
+    if dist is None:
+        return False
+    try:
+        where = Path(dist.locate_file("")).resolve()
+    except (OSError, TypeError, ValueError):
+        return False
+    for root in _trusted_roots():
+        try:
+            where.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _entry_points(group: str) -> list:
+    try:
+        return list(importlib.metadata.entry_points(group=group))
+    except TypeError:  # Python < 3.10
+        return list(importlib.metadata.entry_points().get(group, []))
+
+
+def list_plugins() -> dict[str, list[dict]]:
+    """Describe installed plugins WITHOUT importing them (safe to call from
+    a UI). Each entry: {name, value, dist, trusted}."""
+    out: dict[str, list[dict]] = {"probes": [], "reports": []}
+    for group, key in (("explotica.probes", "probes"), ("explotica.reports", "reports")):
+        for ep in _entry_points(group):
+            dist = getattr(ep, "dist", None)
+            out[key].append({"name": ep.name, "value": ep.value,
+                             "dist": getattr(dist, "name", None) if dist else None,
+                             "trusted": _is_trusted(ep)})
+    return out
+
+
+def discover_plugins() -> dict[str, list[str]]:
+    """Load plugins from the `explotica.probes` / `explotica.reports` entry
+    points of distributions installed in site-packages. Entry points found
+    elsewhere on sys.path (e.g. the current directory) are skipped with a
+    warning. Returns {group: [loaded plugin names]}; idempotent.
+    """
+    loaded: dict[str, list[str]] = {"probes": [], "reports": []}
+    for group, key, register in (("explotica.probes", "probes", register_probe),
+                                 ("explotica.reports", "reports", register_report)):
+        for ep in _entry_points(group):
+            if not _is_trusted(ep):
+                log.warning("skipping plugin %s: its distribution is not "
+                            "installed in site-packages", ep.name)
+                continue
+            try:
+                cls = ep.load()
+                register(cls() if callable(cls) else cls)
+                loaded[key].append(ep.name)
+            except Exception as e:  # noqa: BLE001
+                log.warning("failed to load %s plugin %s: %s", key, ep.name, e)
     if loaded["probes"] or loaded["reports"]:
         log.info("plugin discovery: %d probe(s), %d report(s)",
                  len(loaded["probes"]), len(loaded["reports"]))

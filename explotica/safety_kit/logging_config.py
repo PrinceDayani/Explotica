@@ -67,7 +67,13 @@ def configure(level: Optional[str] = None,
     level_name = (level
                   or os.environ.get("EXPLOTICA_LOG_LEVEL")
                   or "WARNING").upper()
-    level_value = getattr(logging, level_name, logging.WARNING)
+    # Only real level names — getattr(logging, name) would accept any module
+    # attribute (e.g. "BASIC_FORMAT") and crash setLevel().
+    level_value = logging.getLevelNamesMapping().get(level_name)
+    if not isinstance(level_value, int):
+        sys.stderr.write(f"explotica: unknown log level {level_name!r}; "
+                         "using WARNING\n")
+        level_value = logging.WARNING
     root.setLevel(level_value)
 
     kind = (format_kind
